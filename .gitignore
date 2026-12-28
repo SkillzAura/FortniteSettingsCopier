@@ -1,0 +1,10 @@
+accounts.json
+accounts.json.tmp
+settings.json
+sync_profiles.json
+backups/
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
