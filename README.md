@@ -23,12 +23,12 @@ Copy, transfer, backup, and share Fortnite **keybinds, sensitivity, and cloud se
 
 ## Quick Start
 
-1. Download **`FortniteCloudSettingsSync_v6.pyw`** from the **[Releases](../../releases)** tab (or directly from this repo) and place it in its **own dedicated folder**.
+1. Download **`FortniteSettingCopier.pyw`** from the **[Releases](../../releases)** tab (or directly from this repo) and place it in its **own dedicated folder**.
 2. Install dependencies:
    ```powershell
    pip install -r requirements.txt
    ```
-3. Double-click `FortniteCloudSettingsSync_v6.pyw` (or run `pyw FortniteCloudSettingsSync_v6.pyw`).
+3. Double-click `FortniteSettingCopier.pyw` (or run `pyw FortniteSettingCopier.pyw`).
 
 ### Run from Source
 
