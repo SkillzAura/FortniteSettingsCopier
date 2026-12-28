@@ -18,7 +18,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parent
 PKG_DIR = ROOT / "fcss"
-DEFAULT_OUTPUT = ROOT / "FortniteCloudSettingsSync_v6.pyw"
+DEFAULT_OUTPUT = ROOT / "FortniteSettingCopier.pyw"
 
 LOADER_TEMPLATE = r'''#!/usr/bin/env python3
 """
@@ -121,7 +121,7 @@ def build_exe() -> int:
         "--onefile",
         "--windowed",
         "--name",
-        "FortniteCloudSettingsSync_v6",
+        "FortniteSettingCopier.pyw",
         str(ROOT / "main.py"),
     ]
     print("Running:", " ".join(cmd))
