@@ -1,4 +1,4 @@
-"""Unit tests for pure logic in Fortnite Cloud Settings Sync v6."""
+"""Unit tests for pure logic in FortniteSettingsCopier."""
 
 from datetime import datetime, timedelta, timezone
 import json
@@ -13,6 +13,7 @@ from fcss.cloud_storage import FortniteCloudStorage
 from fcss.epic_auth import EpicGamesAuth
 from fcss.security import DPAPI_PREFIX, decrypt_secret, encrypt_secret, is_dpapi_available
 from fcss.store import AccountStore, PreferencesStore, SyncProfileStore
+from fcss.updater import _extract_pyw_from_zip, _pick_update_asset, is_newer_version, parse_version
 from fcss.utils import (
     compute_file_hash,
     extract_code_from_input,
@@ -242,6 +243,42 @@ class TestAuthAndCloud(unittest.TestCase):
             h = compute_file_hash(f, "sha256")
             self.assertTrue(file_matches_cloud_entry(f, {"hash256": h}))
             self.assertFalse(file_matches_cloud_entry(f, {"hash256": "0" * 64}))
+
+
+class TestUpdater(unittest.TestCase):
+    def test_version_comparison(self):
+        self.assertEqual(parse_version("v1"), (1,))
+        self.assertEqual(parse_version("v1.0.0"), (1,))
+        self.assertTrue(is_newer_version("v1.1", "v1"))
+        self.assertTrue(is_newer_version("v2.0", "v1.9"))
+        self.assertFalse(is_newer_version("v1.0", "v1"))
+        self.assertFalse(is_newer_version("v1.1", "v1.2"))
+
+    def test_pick_asset_prefers_pyw(self):
+        release = {
+            "assets": [
+                {"name": "FortniteSettingsCopier-v1.2.zip", "browser_download_url": "https://example.com/a.zip"},
+                {"name": "FortniteSettingsCopier.pyw", "browser_download_url": "https://example.com/a.pyw"},
+            ]
+        }
+        self.assertEqual(_pick_update_asset(release), ("pyw", "https://example.com/a.pyw"))
+        zip_only = {"assets": [release["assets"][0]]}
+        self.assertEqual(_pick_update_asset(zip_only), ("zip", "https://example.com/a.zip"))
+
+    def test_extract_pyw_ignores_accounts_and_backups(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "rel.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("FortniteSettingsCopier.pyw", b"print('ok')")
+                zf.writestr("accounts.json", b"{}")
+                zf.writestr("backups/x.sav", b"bad")
+            out_pyw = Path(tmp) / "out.pyw"
+            self.assertTrue(_extract_pyw_from_zip(zpath, out_pyw))
+            self.assertEqual(out_pyw.read_bytes(), b"print('ok')")
+            self.assertFalse((Path(tmp) / "accounts.json").exists())
+            self.assertFalse((Path(tmp) / "backups").exists())
 
 
 if __name__ == "__main__":
