@@ -17,15 +17,19 @@ from fcss.utils import (
     format_size,
     get_backups_dir,
     parse_log_message,
+    scan_backups,
 )
 from fcss.widgets import (
     FlatButton,
+    StepTab,
     ThemedCard,
-    ThemedCheckBox,
     ThemedCheckList,
-    ThemedTextPromptDialog,
+    ThemedConfirmDialog,
+    ThemedSyncOptionsDialog,
     bind_themed_text_context_menus,
     bind_themed_tooltips,
+    create_app_icon,
+    update_tooltip,
 )
 
 if TYPE_CHECKING:
@@ -36,20 +40,21 @@ class MainToAltSyncDialog(wx.Dialog):
     """Guided 4-step wizard for copying settings between source and target accounts."""
 
     STEP_TITLES = (
-        "1. Source Account",
-        "2. Choose Settings",
-        "3. Target Account",
-        "4. Upload Settings",
+        "Source Account",
+        "Choose Settings",
+        "Target Account",
+        "Upload Settings",
     )
 
     def __init__(self, app_frame: "FortniteCloudApp", initial_profile: Optional[Dict] = None):
         super().__init__(
             app_frame,
-            title="Sync Guide: Copy Settings Between Accounts",
+            title="Sync Guide",
             size=(760, 720),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         self.app = app_frame
+        self.SetIcon(create_app_icon(32))
         self.step = 1
         self.main_account_id: Optional[str] = None
         self.main_display_name: Optional[str] = None
@@ -74,6 +79,8 @@ class MainToAltSyncDialog(wx.Dialog):
         self._cached_account_key: Optional[Tuple] = None
         self._cached_main_for_choices: Optional[str] = None
         self._s2_file_names: List[str] = []
+        self._s2_checked_names: List[str] = []
+        self._pending_reselect: Optional[Tuple[List[str], str]] = None
         self._guide_log_history: List[Tuple[str, str, str, str]] = []
         self._s4_result_level: str = "fg"
         self._custom_backup_dir: str = str(get_backups_dir())
@@ -140,19 +147,22 @@ class MainToAltSyncDialog(wx.Dialog):
         root_sizer = wx.BoxSizer(wx.VERTICAL)
 
         progress_bar = wx.BoxSizer(wx.HORIZONTAL)
-        self._step_headers: List[wx.StaticText] = []
+        self._nav_prev_btn = FlatButton(self._root_panel, "‹", t, pad_x=10, pad_y=4)
+        self._nav_prev_btn.SetToolTip("Previous step")
+        self._nav_prev_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_step_header_click(self.step - 1))
+        progress_bar.Add(self._nav_prev_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+
+        self._step_tabs: List[StepTab] = []
         for idx, title in enumerate(self.STEP_TITLES, start=1):
-            lbl = wx.StaticText(self._root_panel, label=title)
-            lbl.SetToolTip(f"Click to jump to {title} and review your choice.")
-            lbl.Bind(wx.EVT_LEFT_UP, lambda _e, s=idx: self._on_step_header_click(s))
-            self._step_headers.append(lbl)
-            progress_bar.Add(lbl, 0, wx.ALIGN_CENTER_VERTICAL)
-            if idx < len(self.STEP_TITLES):
-                progress_bar.Add(
-                    wx.StaticText(self._root_panel, label="   →   "),
-                    0,
-                    wx.ALIGN_CENTER_VERTICAL,
-                )
+            tab = StepTab(self._root_panel, title, t, on_click=lambda s=idx: self._on_step_header_click(s))
+            tab.SetToolTip(f"Open {title}")
+            self._step_tabs.append(tab)
+            progress_bar.Add(tab, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6 if idx < len(self.STEP_TITLES) else 0)
+
+        self._nav_next_btn = FlatButton(self._root_panel, "›", t, pad_x=10, pad_y=4)
+        self._nav_next_btn.SetToolTip("Next step")
+        self._nav_next_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_step_header_click(self.step + 1))
+        progress_bar.Add(self._nav_next_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 8)
         root_sizer.Add(progress_bar, 0, wx.ALL | wx.ALIGN_CENTER_HORIZONTAL, 12)
 
         self._step_panels: List[wx.Panel] = [
@@ -161,25 +171,36 @@ class MainToAltSyncDialog(wx.Dialog):
             self._build_step3_panel(self._root_panel),
             self._build_step4_panel(self._root_panel),
         ]
+        self._step_sizers: List[wx.SizerItem] = []
         for sp in self._step_panels:
-            root_sizer.Add(sp, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
+            item = root_sizer.Add(sp, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
+            self._step_sizers.append(item)
 
         self.progress_gauge = wx.Gauge(self._root_panel, range=100, size=(-1, 8))
         self.progress_gauge.Hide()
         root_sizer.Add(self.progress_gauge, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 12)
 
         log_card = ThemedCard(self._root_panel, "Activity Log", t)
+        self._log_card = log_card
         log_sizer = wx.BoxSizer(wx.VERTICAL)
         self.guide_log = wx.TextCtrl(
             log_card.content,
-            size=(-1, 95),
+            size=(-1, 125),
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_RICH2 | wx.BORDER_NONE,
         )
         self.guide_log.SetFont(make_log_font())
-        self.guide_log.SetToolTip("Step-by-step messages showing what happened.")
         log_sizer.Add(border_wrap(log_card.content, self.guide_log), 1, wx.EXPAND)
         log_card.content.SetSizer(log_sizer)
-        root_sizer.Add(log_card, 0, wx.ALL | wx.EXPAND, 12)
+        self._log_card_item = root_sizer.Add(log_card, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 12)
+
+        bottom_bar = wx.BoxSizer(wx.HORIZONTAL)
+        self.backup_restore_btn = FlatButton(self._root_panel, "Backup / Restore", t, pad_x=12, pad_y=4)
+        self.backup_restore_btn.SetToolTip("Browse saved backups and restore if you copied to the wrong account")
+        self.backup_restore_btn.Bind(wx.EVT_BUTTON, lambda e: self.app.on_open_backup_restore(e))
+        self.backup_restore_btn.Show(bool(scan_backups()))
+        bottom_bar.AddStretchSpacer(1)
+        bottom_bar.Add(self.backup_restore_btn, 0)
+        root_sizer.Add(bottom_bar, 0, wx.ALL | wx.EXPAND, 10)
 
         self._root_panel.SetSizer(root_sizer)
         self._root_panel.Layout()
@@ -190,17 +211,17 @@ class MainToAltSyncDialog(wx.Dialog):
         panel = wx.Panel(parent)
         sizer = wx.BoxSizer(wx.VERTICAL)
 
-        intro = wx.StaticText(panel, label="Step 1: Choose the account to copy settings FROM.")
+        intro = wx.StaticText(panel, label="Choose the account to copy settings from")
         font = intro.GetFont()
         font.SetWeight(wx.FONTWEIGHT_BOLD)
         intro.SetFont(font)
         sizer.Add(intro, 0, wx.ALL, 6)
 
-        cur_card = ThemedCard(panel, "Currently Signed-In Account", t)
+        cur_card = ThemedCard(panel, "Currently Signed In Account", t)
         cur_sizer = wx.BoxSizer(wx.VERTICAL)
         self.s1_current_lbl = wx.StaticText(cur_card.content, label="Not signed in")
-        self.s1_use_current_btn = FlatButton(cur_card.content, "Use Current as Source →", t, variant="accent", pad_x=14, pad_y=6)
-        self.s1_use_current_btn.SetToolTip("Copy settings from the account that is currently signed in.")
+        self.s1_use_current_btn = FlatButton(cur_card.content, "Use Current as Source", t, variant="accent", pad_x=14, pad_y=6)
+        self.s1_use_current_btn.SetToolTip("Copy settings from the currently signed in account")
         self.s1_use_current_btn.Bind(wx.EVT_BUTTON, self._on_s1_use_current)
         cur_sizer.Add(self.s1_current_lbl, 0, wx.BOTTOM | wx.EXPAND, 8)
         cur_sizer.Add(self.s1_use_current_btn, 0, wx.ALIGN_RIGHT)
@@ -210,46 +231,48 @@ class MainToAltSyncDialog(wx.Dialog):
         saved_card = ThemedCard(panel, "Or pick a saved account", t)
         saved_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.s1_choice = wx.Choice(saved_card.content)
-        self.s1_choice.SetToolTip("Choosing an account here loads it and jumps to Step 2.")
+        self.s1_choice.SetToolTip("Choosing an account loads it and moves to Choose Settings")
         self.s1_choice.Bind(wx.EVT_CHOICE, self._on_s1_choice)
         saved_sizer.Add(self.s1_choice, 1, wx.ALIGN_CENTER_VERTICAL)
         saved_card.content.SetSizer(saved_sizer)
         sizer.Add(saved_card, 0, wx.ALL | wx.EXPAND, 6)
 
-        browser_card = ThemedCard(panel, "Or sign in using your browser", t)
+        browser_card = ThemedCard(panel, "Or sign in through your browser", t)
         browser_sizer = wx.BoxSizer(wx.VERTICAL)
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
         self.s1_login_btn = FlatButton(browser_card.content, "Login with Epic (Current)", t, pad_x=12, pad_y=6)
-        self.s1_login_btn.SetToolTip("Opens Epic Games using the account already signed in on your browser.")
+        self.s1_login_btn.SetToolTip("Open Epic Games using the account already signed in on your browser")
         self.s1_login_btn.Bind(wx.EVT_BUTTON, lambda e: self.app.on_login(e))
         self.s1_switch_btn = FlatButton(browser_card.content, "Switch Account (Browser)", t, pad_x=12, pad_y=6)
-        self.s1_switch_btn.SetToolTip("Opens Epic Games so you can choose a different account in your browser.")
+        self.s1_switch_btn.SetToolTip("Open Epic Games to choose a different account in your browser")
         self.s1_switch_btn.Bind(wx.EVT_BUTTON, lambda e: self.app.on_switch_browser_account(e))
         btn_row.Add(self.s1_login_btn, 0, wx.RIGHT, 10)
         btn_row.Add(self.s1_switch_btn, 0)
         browser_sizer.Add(btn_row, 0, wx.BOTTOM, 10)
 
         code_row = wx.BoxSizer(wx.HORIZONTAL)
-        code_lbl = wx.StaticText(browser_card.content, label="Paste URL / Code:")
+        code_lbl = wx.StaticText(browser_card.content, label="Authorization Code")
         self.s1_code_input = wx.TextCtrl(browser_card.content, style=wx.TE_PROCESS_ENTER | wx.BORDER_NONE)
-        self.s1_code_input.SetToolTip("Paste the Epic redirect link, code, or response text from your browser.")
+        self.s1_code_input.SetHint("Insert authorizationCode here")
+        self.s1_code_input.SetToolTip("Copy the text in quotes after authorizationCode in your browser and paste it here")
         self.s1_code_input.Bind(wx.EVT_TEXT_ENTER, self._on_s1_sign_in_code)
-        self.s1_code_input.Bind(wx.EVT_TEXT, lambda _e: self._refresh_code_highlights())
-        self.s1_signin_btn = FlatButton(browser_card.content, "Sign In & Continue →", t, pad_x=14, pad_y=6)
-        self.s1_signin_btn.SetToolTip("Sign in with the pasted code and move to Step 2.")
+        self.s1_code_input.Bind(wx.EVT_TEXT, lambda _e: self._refresh_all_views())
+        self.s1_signin_btn = FlatButton(browser_card.content, "Sign In & Continue", t, pad_x=14, pad_y=6)
+        self.s1_signin_btn.SetToolTip("Sign in with the authorization code and continue")
         self.s1_signin_btn.Bind(wx.EVT_BUTTON, self._on_s1_sign_in_code)
         code_row.Add(code_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         code_row.Add(border_wrap(browser_card.content, self.s1_code_input), 1, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 8)
         code_row.Add(self.s1_signin_btn, 0, wx.ALIGN_CENTER_VERTICAL)
-        browser_sizer.Add(code_row, 0, wx.BOTTOM | wx.EXPAND, 8)
+        browser_sizer.Add(code_row, 0, wx.BOTTOM | wx.EXPAND, 6)
 
-        browser_sizer.Add(
-            wx.StaticText(
-                browser_card.content,
-                label="Signed-in accounts are saved securely on this PC for easy switching next time.",
-            ),
-            0,
+        self.s1_hint_lbl = wx.StaticText(
+            browser_card.content,
+            label="After signing in, copy the text in quotes after authorizationCode and paste it above",
         )
+        small_font = self.s1_hint_lbl.GetFont()
+        small_font.SetPointSize(max(7, small_font.GetPointSize() - 1))
+        self.s1_hint_lbl.SetFont(small_font)
+        browser_sizer.Add(self.s1_hint_lbl, 0)
         browser_card.content.SetSizer(browser_sizer)
         sizer.Add(browser_card, 0, wx.ALL | wx.EXPAND, 6)
 
@@ -263,7 +286,7 @@ class MainToAltSyncDialog(wx.Dialog):
 
         intro = wx.StaticText(
             panel,
-            label="Step 2: Check the settings you want to copy, or copy all device settings at once.",
+            label="Check the settings to copy, or copy all device settings at once",
         )
         font = intro.GetFont()
         font.SetWeight(wx.FONTWEIGHT_BOLD)
@@ -294,17 +317,16 @@ class MainToAltSyncDialog(wx.Dialog):
         self.s2_sel_all_btn = FlatButton(sel_card.content, "Check All", t, pad_x=10, pad_y=5)
         self.s2_sel_all_btn.SetToolTip("Check every settings file in the list above.")
         self.s2_sel_all_btn.Bind(wx.EVT_BUTTON, lambda _e: self.s2_checklist.set_all_checked(True))
-        self.s2_sel_clear_btn = FlatButton(sel_card.content, "Clear Checks", t, pad_x=10, pad_y=5)
-        self.s2_sel_clear_btn.SetToolTip("Uncheck all files.")
+        self.s2_sel_clear_btn = FlatButton(sel_card.content, "Clear All", t, pad_x=10, pad_y=5)
         self.s2_sel_clear_btn.Bind(wx.EVT_BUTTON, lambda _e: self.s2_checklist.set_all_checked(False))
 
-        self.s2_copy_selected_btn = FlatButton(sel_card.content, "Device Settings Checked (0) →", t, pad_x=14, pad_y=6)
-        self.s2_copy_selected_btn.SetToolTip("Continue with only the checked settings files above.")
+        self.s2_copy_selected_btn = FlatButton(sel_card.content, "Device Settings Checked (0)", t, pad_x=14, pad_y=6)
+        self.s2_copy_selected_btn.SetToolTip("Continue with only the checked settings files above")
         self.s2_copy_selected_btn.Bind(wx.EVT_BUTTON, self._on_s2_copy_selected)
 
-        self.s2_copy_all_btn = FlatButton(sel_card.content, "Copy All Device Settings →", t, variant="accent", pad_x=14, pad_y=6)
+        self.s2_copy_all_btn = FlatButton(sel_card.content, "Copy All Device Settings", t, variant="accent", pad_x=14, pad_y=6)
         self.s2_copy_all_btn.SetToolTip(
-            "Copy all listed device settings files at once. Restricted files are only included if you untick 'Hide restricted files'."
+            "Copy all listed device settings files. Shows a confirmation list before continuing"
         )
         self.s2_copy_all_btn.Bind(wx.EVT_BUTTON, self._on_s2_copy_all)
 
@@ -353,21 +375,21 @@ class MainToAltSyncDialog(wx.Dialog):
         panel = wx.Panel(parent)
         sizer = wx.BoxSizer(wx.VERTICAL)
 
-        intro = wx.StaticText(panel, label="Step 3: Choose the account to copy settings TO.")
+        intro = wx.StaticText(panel, label="Choose the account to copy settings to")
         font = intro.GetFont()
         font.SetWeight(wx.FONTWEIGHT_BOLD)
         intro.SetFont(font)
         sizer.Add(intro, 0, wx.ALL, 6)
 
         self.s3_summary_lbl = wx.StaticText(panel, label="From: -  |  Ready: -")
-        self.s3_summary_lbl.SetToolTip("What you selected in Steps 1 and 2.")
+        self.s3_summary_lbl.SetToolTip("What you selected in the previous steps")
         sizer.Add(self.s3_summary_lbl, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 6)
 
-        alt_cur_card = ThemedCard(panel, "Currently Signed-In Account", t)
+        alt_cur_card = ThemedCard(panel, "Currently Signed In Account", t)
         alt_cur_sizer = wx.BoxSizer(wx.VERTICAL)
         self.s3_current_lbl = wx.StaticText(alt_cur_card.content, label="Not signed in")
-        self.s3_use_current_btn = FlatButton(alt_cur_card.content, "Use Current as Target →", t, variant="accent", pad_x=14, pad_y=6)
-        self.s3_use_current_btn.SetToolTip("Use the currently signed-in account as the target.")
+        self.s3_use_current_btn = FlatButton(alt_cur_card.content, "Use Current as Target", t, variant="accent", pad_x=14, pad_y=6)
+        self.s3_use_current_btn.SetToolTip("Use the currently signed in account as the target")
         self.s3_use_current_btn.Bind(wx.EVT_BUTTON, self._on_s3_use_current)
         alt_cur_sizer.Add(self.s3_current_lbl, 0, wx.BOTTOM | wx.EXPAND, 8)
         alt_cur_sizer.Add(self.s3_use_current_btn, 0, wx.ALIGN_RIGHT)
@@ -377,7 +399,7 @@ class MainToAltSyncDialog(wx.Dialog):
         alt_saved_card = ThemedCard(panel, "Or pick a different saved account", t)
         alt_saved_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.s3_choice = wx.Choice(alt_saved_card.content)
-        self.s3_choice.SetToolTip("Your source account is hidden here so you don't accidentally pick it twice.")
+        self.s3_choice.SetToolTip("Your source account is hidden here so you do not pick it twice")
         self.s3_choice.Bind(wx.EVT_CHOICE, self._on_s3_choice)
         alt_saved_sizer.Add(self.s3_choice, 1, wx.ALIGN_CENTER_VERTICAL)
         alt_saved_card.content.SetSizer(alt_saved_sizer)
@@ -387,28 +409,38 @@ class MainToAltSyncDialog(wx.Dialog):
         alt_browser_sizer = wx.BoxSizer(wx.VERTICAL)
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
         self.s3_switch_btn = FlatButton(alt_browser_card.content, "Switch Account (Browser)", t, pad_x=12, pad_y=6)
-        self.s3_switch_btn.SetToolTip("Opens Epic Games so you can sign in to the target account.")
+        self.s3_switch_btn.SetToolTip("Open Epic Games to sign in to the target account")
         self.s3_switch_btn.Bind(wx.EVT_BUTTON, lambda e: self.app.on_switch_browser_account(e))
         self.s3_login_btn = FlatButton(alt_browser_card.content, "Login with Epic (Current)", t, pad_x=12, pad_y=6)
-        self.s3_login_btn.SetToolTip("Reuse whichever Epic account is currently signed in on your browser.")
+        self.s3_login_btn.SetToolTip("Reuse whichever Epic account is currently signed in on your browser")
         self.s3_login_btn.Bind(wx.EVT_BUTTON, lambda e: self.app.on_login(e))
         btn_row.Add(self.s3_switch_btn, 0, wx.RIGHT, 10)
         btn_row.Add(self.s3_login_btn, 0)
         alt_browser_sizer.Add(btn_row, 0, wx.BOTTOM, 10)
 
         code_row = wx.BoxSizer(wx.HORIZONTAL)
-        code_lbl = wx.StaticText(alt_browser_card.content, label="Paste URL / Code:")
+        code_lbl = wx.StaticText(alt_browser_card.content, label="Authorization Code")
         self.s3_code_input = wx.TextCtrl(alt_browser_card.content, style=wx.TE_PROCESS_ENTER | wx.BORDER_NONE)
-        self.s3_code_input.SetToolTip("Paste the Epic redirect link, code, or response text from your browser.")
+        self.s3_code_input.SetHint("Insert authorizationCode here")
+        self.s3_code_input.SetToolTip("Copy the text in quotes after authorizationCode in your browser and paste it here")
         self.s3_code_input.Bind(wx.EVT_TEXT_ENTER, self._on_s3_sign_in_code)
-        self.s3_code_input.Bind(wx.EVT_TEXT, lambda _e: self._refresh_code_highlights())
-        self.s3_signin_btn = FlatButton(alt_browser_card.content, "Sign In & Continue →", t, pad_x=14, pad_y=6)
-        self.s3_signin_btn.SetToolTip("Sign in to the target account and continue to the final review.")
+        self.s3_code_input.Bind(wx.EVT_TEXT, lambda _e: self._refresh_all_views())
+        self.s3_signin_btn = FlatButton(alt_browser_card.content, "Sign In & Continue", t, pad_x=14, pad_y=6)
+        self.s3_signin_btn.SetToolTip("Sign in to the target account and continue to review")
         self.s3_signin_btn.Bind(wx.EVT_BUTTON, self._on_s3_sign_in_code)
         code_row.Add(code_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         code_row.Add(border_wrap(alt_browser_card.content, self.s3_code_input), 1, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 8)
         code_row.Add(self.s3_signin_btn, 0, wx.ALIGN_CENTER_VERTICAL)
-        alt_browser_sizer.Add(code_row, 0, wx.EXPAND)
+        alt_browser_sizer.Add(code_row, 0, wx.BOTTOM | wx.EXPAND, 6)
+
+        self.s3_hint_lbl = wx.StaticText(
+            alt_browser_card.content,
+            label="After signing in, copy the text in quotes after authorizationCode and paste it above",
+        )
+        small_font3 = self.s3_hint_lbl.GetFont()
+        small_font3.SetPointSize(max(7, small_font3.GetPointSize() - 1))
+        self.s3_hint_lbl.SetFont(small_font3)
+        alt_browser_sizer.Add(self.s3_hint_lbl, 0)
         alt_browser_card.content.SetSizer(alt_browser_sizer)
         sizer.Add(alt_browser_card, 0, wx.ALL | wx.EXPAND, 6)
 
@@ -429,7 +461,7 @@ class MainToAltSyncDialog(wx.Dialog):
         panel = wx.Panel(parent)
         sizer = wx.BoxSizer(wx.VERTICAL)
 
-        intro = wx.StaticText(panel, label="Step 4: Double-check everything, then click Copy to Target.")
+        intro = wx.StaticText(panel, label="Double check everything, then click Copy Settings to Target")
         font = intro.GetFont()
         font.SetWeight(wx.FONTWEIGHT_BOLD)
         intro.SetFont(font)
@@ -450,45 +482,21 @@ class MainToAltSyncDialog(wx.Dialog):
         review_sizer.Add(self.s4_from_lbl, 0, wx.BOTTOM | wx.EXPAND, 6)
         review_sizer.Add(self.s4_to_lbl, 0, wx.BOTTOM | wx.EXPAND, 10)
         review_sizer.Add(self.s4_file_lbl, 0, wx.BOTTOM | wx.EXPAND, 6)
-        review_sizer.Add(self.s4_alt_existing_lbl, 0, wx.BOTTOM | wx.EXPAND, 12)
+        review_sizer.Add(self.s4_alt_existing_lbl, 0, wx.BOTTOM | wx.EXPAND, 16)
 
-        self.s4_backup_check = ThemedCheckBox(
-            review_card.content,
-            label="Back up target files before replacing them (Recommended)",
-        )
-        self.s4_backup_check.SetToolTip(
-            "Saves the target account's current settings first so you can undo if needed."
-        )
-        self.s4_backup_check.SetValue(True)
-
-        self.s4_skip_identical_check = ThemedCheckBox(
-            review_card.content,
-            label="Skip files that are already the same",
-        )
-        self.s4_skip_identical_check.SetToolTip(
-            "Compares file contents safely and skips any file that is already identical on the target account."
-        )
-        self.s4_skip_identical_check.SetValue(bool(self.app.prefs.get("skip_identical_uploads", True)))
-
-        review_sizer.Add(self.s4_backup_check, 0, wx.BOTTOM, 6)
-        review_sizer.Add(self.s4_skip_identical_check, 0, wx.BOTTOM, 16)
-
-        # Prominent action bar directly beneath the summary (no huge empty void!)
+        # Prominent action bar directly beneath the summary
         primary_row = wx.BoxSizer(wx.HORIZONTAL)
         self.s4_back_btn = FlatButton(review_card.content, "← Back", t, pad_x=14, pad_y=8)
-        self.s4_back_btn.SetToolTip("Go back to Step 3 (Target Account).")
         self.s4_back_btn.Bind(wx.EVT_BUTTON, lambda _e: self._show_step(3))
 
-        self.s4_upload_btn = FlatButton(review_card.content, "Copy to Target", t, variant="accent", pad_x=28, pad_y=10)
-        self.s4_upload_btn.SetToolTip("Back up existing files (if checked) and copy these settings to the target account.")
+        self.s4_upload_btn = FlatButton(review_card.content, "Copy Settings to Target", t, variant="accent", pad_x=28, pad_y=10)
+        self.s4_upload_btn.SetToolTip("Opens options to back up target files or save as a preset before copying")
         self.s4_upload_btn.Bind(wx.EVT_BUTTON, self._on_s4_upload)
 
         self.s4_switch_main_btn = FlatButton(review_card.content, "Switch Back to Source", t, pad_x=14, pad_y=8)
-        self.s4_switch_main_btn.SetToolTip("Switch back to the account you copied from.")
         self.s4_switch_main_btn.Bind(wx.EVT_BUTTON, self._on_s4_switch_back_main)
 
         self.s4_done_btn = FlatButton(review_card.content, "Done", t, variant="accent", pad_x=22, pad_y=8)
-        self.s4_done_btn.SetToolTip("Close the Sync Guide.")
         self.s4_done_btn.Bind(wx.EVT_BUTTON, lambda _e: self.Close())
 
         primary_row.Add(self.s4_back_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
@@ -498,18 +506,11 @@ class MainToAltSyncDialog(wx.Dialog):
         primary_row.Add(self.s4_done_btn, 0, wx.ALIGN_CENTER_VERTICAL)
         review_sizer.Add(primary_row, 0, wx.BOTTOM | wx.EXPAND, 12)
 
-        # Subtle secondary helpers row
         sec_row = wx.BoxSizer(wx.HORIZONTAL)
-        self.s4_save_profile_btn = FlatButton(review_card.content, "Save Shortcut (Optional)", t, pad_x=10, pad_y=4)
-        self.s4_save_profile_btn.SetToolTip(
-            "Optionally save this pair of accounts and files as a shortcut for later."
-        )
-        self.s4_save_profile_btn.Bind(wx.EVT_BUTTON, self._on_s4_save_profile)
-        self.s4_refresh_alt_btn = FlatButton(review_card.content, "Refresh Target Status", t, pad_x=10, pad_y=4)
-        self.s4_refresh_alt_btn.SetToolTip("Re-check what files currently exist on the target account.")
-        self.s4_refresh_alt_btn.Bind(wx.EVT_BUTTON, self._on_s4_refresh_alt)
-        sec_row.Add(self.s4_save_profile_btn, 0, wx.RIGHT, 10)
-        sec_row.Add(self.s4_refresh_alt_btn, 0)
+        self.s4_refresh_btn = FlatButton(review_card.content, "Refresh Status", t, pad_x=10, pad_y=4)
+        self.s4_refresh_btn.SetToolTip("Refresh both source and target account statuses")
+        self.s4_refresh_btn.Bind(wx.EVT_BUTTON, self._on_s4_refresh_status)
+        sec_row.Add(self.s4_refresh_btn, 0)
         sec_row.AddStretchSpacer(1)
         review_sizer.Add(sec_row, 0, wx.EXPAND)
 
@@ -518,9 +519,7 @@ class MainToAltSyncDialog(wx.Dialog):
 
         self.s4_result_lbl = wx.StaticText(panel, label="")
         self.s4_result_lbl.Wrap(680)
-        sizer.Add(self.s4_result_lbl, 0, wx.ALL | wx.EXPAND, 10)
-
-        sizer.AddStretchSpacer(1)
+        sizer.Add(self.s4_result_lbl, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 10)
         panel.SetSizer(sizer)
         return panel
 
@@ -542,28 +541,19 @@ class MainToAltSyncDialog(wx.Dialog):
         self.s4_result_lbl.Refresh()
 
     def _update_step_header_styles(self) -> None:
-        t = THEMES[self.app.theme_mode]
-        for idx, header in enumerate(self._step_headers, start=1):
+        for idx, tab in enumerate(self._step_tabs, start=1):
             base = self.STEP_TITLES[idx - 1]
-            font = header.GetFont()
             clickable = self._can_jump_to_step(idx)
-            header.SetCursor(wx.Cursor(wx.CURSOR_HAND if clickable else wx.CURSOR_ARROW))
             if idx == self.step:
-                header.SetLabel(base)
-                font.SetWeight(wx.FONTWEIGHT_BOLD)
-                font.SetUnderlined(False)
-                header.SetForegroundColour(wx.Colour(t["auth"]))
+                tab.set_state("active", base)
             elif idx < self.step:
-                header.SetLabel(f"✓ {base}")
-                font.SetWeight(wx.FONTWEIGHT_NORMAL)
-                font.SetUnderlined(clickable)
-                header.SetForegroundColour(wx.Colour(t["ok"]))
+                tab.set_state("done", f"✓ {base}")
+            elif clickable:
+                tab.set_state("ready", base)
             else:
-                header.SetLabel(base)
-                font.SetWeight(wx.FONTWEIGHT_NORMAL)
-                font.SetUnderlined(clickable)
-                header.SetForegroundColour(wx.Colour(t["fg"] if clickable else t["muted"]))
-            header.SetFont(font)
+                tab.set_state("locked", base)
+        self._nav_prev_btn.Enable(self.step > 1 and self._can_jump_to_step(self.step - 1))
+        self._nav_next_btn.Enable(self.step < len(self.STEP_TITLES) and self._can_jump_to_step(self.step + 1))
 
     def apply_theme_mode(self, mode: str) -> None:
         t = THEMES[mode]
@@ -571,6 +561,8 @@ class MainToAltSyncDialog(wx.Dialog):
         self._update_step_header_styles()
         self.s4_result_lbl.SetForegroundColour(wx.Colour(t[self._s4_result_level]))
         self.s2_backup_dir_lbl.SetForegroundColour(wx.Colour(t["muted"]))
+        self.s1_hint_lbl.SetForegroundColour(wx.Colour(t["muted"]))
+        self.s3_hint_lbl.SetForegroundColour(wx.Colour(t["muted"]))
         rerender_colored_log(self.guide_log, self._guide_log_history, mode)
         self.Refresh()
         self.Update()
@@ -588,6 +580,9 @@ class MainToAltSyncDialog(wx.Dialog):
         self.step = step
         for idx, panel in enumerate(self._step_panels, start=1):
             panel.Show(idx == step)
+            # On Step 4, let Activity Log expand to eliminate the awkward empty gap
+            self._step_sizers[idx - 1].SetProportion(0 if step == 4 else 1)
+        self._log_card_item.SetProportion(1 if step == 4 else 0)
         self._update_step_header_styles()
 
         if step == 4:
@@ -603,8 +598,13 @@ class MainToAltSyncDialog(wx.Dialog):
         self.s1_signin_btn.set_highlight(s1_valid and not self.app._busy)
         self.s3_signin_btn.set_highlight(s3_valid and not self.app._busy)
 
-    def _refresh_s2_file_choices(self) -> None:
-        previously_checked = set(self._get_checked_s2_filenames())
+    def _refresh_s2_file_choices(self, force_from_app: bool = False) -> None:
+        # Preserve checked selections across tab switches for the whole Sync Guide lifetime
+        current_checked = set(self._get_checked_s2_filenames()) or set(self._s2_checked_names)
+        cur_id = self.app.auth.get_credentials()[1]
+        if not force_from_app and self._s2_file_names and cur_id != self.main_account_id:
+            # Keep cached source account file list when currently viewing target account
+            return
         include_restricted = not self.app.filter_restricted
 
         self._s2_file_names = []
@@ -614,21 +614,23 @@ class MainToAltSyncDialog(wx.Dialog):
             filename = str(entry.get("uniqueFilename", "")).strip()
             if not filename or not filename.lower().endswith(".sav"):
                 continue
-            # Strictly respect "Hide restricted files" checkbox!
             if not include_restricted and not self.app.cloud.is_file_allowed(filename):
                 continue
             idx = len(self._s2_file_names)
             self._s2_file_names.append(filename)
             labels.append(format_settings_file_label(filename))
-            if filename in previously_checked:
+            if filename in current_checked:
                 checked_indices.add(idx)
 
-        if self._active_profile and self._active_profile.get("mode") == "selected" and not previously_checked:
+        if self._active_profile and self._active_profile.get("mode") == "selected" and not current_checked:
             wanted = {f.lower() for f in (self._active_profile.get("filenames") or [])}
             for idx, name in enumerate(self._s2_file_names):
                 if name.lower() in wanted:
                     checked_indices.add(idx)
+        elif self.batch_kind == "all" and not current_checked and self._s2_file_names:
+            checked_indices = set(range(len(self._s2_file_names)))
 
+        self._s2_checked_names = [self._s2_file_names[i] for i in sorted(checked_indices)]
         self.s2_checklist.set_items(labels, checked_indices)
 
     def _get_checked_s2_filenames(self) -> List[str]:
@@ -643,9 +645,10 @@ class MainToAltSyncDialog(wx.Dialog):
         self._cached_account_key = key
         self._cached_main_for_choices = self.main_account_id
 
-        # Step 1 saved accounts
+        # Step 1 saved accounts — preserve selected source account when revisiting
         self.s1_choice.Clear()
         self._step1_choice_ids = []
+        s1_sel = 0
         if not accounts:
             self.s1_choice.Append("(No saved accounts yet)")
         else:
@@ -654,15 +657,18 @@ class MainToAltSyncDialog(wx.Dialog):
                 acc_id = entry.get("account_id") or ""
                 self.s1_choice.Append(format_account_label(acc_id, entry.get("display_name")))
                 self._step1_choice_ids.append(acc_id)
-        self.s1_choice.SetSelection(0)
+                if self.main_account_id and acc_id == self.main_account_id:
+                    s1_sel = len(self._step1_choice_ids)
+        self.s1_choice.SetSelection(s1_sel)
 
-        # Step 3 saved accounts — HIDE the source account completely!
+        # Step 3 saved accounts — HIDE source account and preserve selected target account
         other_accounts = [
             entry for entry in accounts
             if not (self.main_account_id and entry.get("account_id") == self.main_account_id)
         ]
         self.s3_choice.Clear()
         self._step3_choice_ids = []
+        s3_sel = 0
         if not other_accounts:
             self.s3_choice.Append("(No other saved accounts yet)")
         else:
@@ -671,7 +677,9 @@ class MainToAltSyncDialog(wx.Dialog):
                 acc_id = entry.get("account_id") or ""
                 self.s3_choice.Append(format_account_label(acc_id, entry.get("display_name")))
                 self._step3_choice_ids.append(acc_id)
-        self.s3_choice.SetSelection(0)
+                if self.alt_account_id and acc_id == self.alt_account_id:
+                    s3_sel = len(self._step3_choice_ids)
+        self.s3_choice.SetSelection(s3_sel)
 
     def _update_step4_details(self) -> None:
         self.s4_from_lbl.SetLabel(f"Copy from:  {self.main_label or '-'}")
@@ -733,46 +741,52 @@ class MainToAltSyncDialog(wx.Dialog):
         self._refresh_choices()
         self._update_step_header_styles()
 
-        # Step 1
+        # Step 1 — only highlight Sign In & Continue when a valid code is pasted
+        s1_code_ready = extract_code_from_input(self.s1_code_input.GetValue()) is not None
         no_s1_accounts = not authed and not self._step1_choice_ids
         if no_s1_accounts:
             self.s1_switch_btn.SetLabel("Choose Account")
-            self.s1_switch_btn.SetToolTip("No saved accounts found yet — open Epic Games to choose an account.")
+            update_tooltip(self, self.s1_switch_btn, "No saved accounts found yet. Open Epic Games to choose an account")
         else:
             self.s1_switch_btn.SetLabel("Switch Account (Browser)")
-            self.s1_switch_btn.SetToolTip("Opens Epic Games so you can choose a different account in your browser.")
+            update_tooltip(self, self.s1_switch_btn, "Open Epic Games to choose a different account in your browser")
         self.s1_current_lbl.SetLabel(
-            f"Currently signed in: {cur_label}" if authed else "Not signed in. Pick a saved account or sign in below."
+            f"Currently signed in: {cur_label}" if authed else "Not signed in. Pick a saved account or sign in below"
         )
         self.s1_use_current_btn.Enable((not busy) and authed)
-        self.s1_use_current_btn.set_highlight((not busy) and authed)
-        self.s1_switch_btn.set_highlight((not busy) and no_s1_accounts)
+        self.s1_use_current_btn.set_highlight((not busy) and authed and (not s1_code_ready))
+        self.s1_switch_btn.set_highlight((not busy) and no_s1_accounts and (not s1_code_ready))
+        self.s1_signin_btn.set_highlight((not busy) and s1_code_ready)
         self.s1_choice.Enable((not busy) and bool(self._step1_choice_ids))
         self.s1_login_btn.Enable(not busy)
         self.s1_switch_btn.Enable(not busy)
         self.s1_signin_btn.Enable(not busy)
 
-        # Step 2
+        # Step 2 — KEEP checklist editable when going back from Step 3/4!
         self.s2_main_lbl.SetLabel(f"Copying from: {self.main_label or '-'}")
+        has_source_files = bool(self._s2_file_names)
         on_main = authed and cur_id == self.main_account_id
-        checked_count = len(self._get_checked_s2_filenames())
-        self.s2_copy_selected_btn.SetLabel(f"Device Settings Checked ({checked_count}) →")
+        can_source_saved = bool(self.main_account_id and self.app.store.get_account(self.main_account_id))
+        source_usable = on_main or (has_source_files and can_source_saved)
+        self._s2_checked_names = self._get_checked_s2_filenames()
+        checked_count = len(self._s2_checked_names)
+        self.s2_copy_selected_btn.SetLabel(f"Device Settings Checked ({checked_count})")
         self.s2_refresh_btn.Enable((not busy) and on_main)
-        self.s2_checklist.Enable((not busy) and on_main and bool(self._s2_file_names))
-        self.s2_sel_all_btn.Enable((not busy) and on_main and bool(self._s2_file_names))
-        self.s2_sel_clear_btn.Enable((not busy) and on_main and checked_count > 0)
-        can_checked = (not busy) and on_main and checked_count > 0
-        can_all = (not busy) and on_main and bool(self._s2_file_names)
+        self.s2_checklist.Enable((not busy) and has_source_files)
+        self.s2_sel_all_btn.Enable((not busy) and has_source_files)
+        self.s2_sel_clear_btn.Enable((not busy) and checked_count > 0)
+        can_checked = (not busy) and source_usable and checked_count > 0
+        can_all = (not busy) and source_usable and has_source_files
         self.s2_copy_selected_btn.Enable(can_checked)
         self.s2_copy_all_btn.Enable(can_all)
-        # Subtle highlight guides user toward the right next button
         self.s2_copy_selected_btn.set_highlight(can_checked)
         self.s2_copy_all_btn.set_highlight(can_all and not can_checked)
         self.s2_browse_btn.Enable(not busy)
         self.s2_back_btn.Enable(not busy)
         self.s2_local_btn.Enable(not busy)
 
-        # Step 3
+        # Step 3 — only highlight Sign In & Continue when a valid code is pasted
+        s3_code_ready = extract_code_from_input(self.s3_code_input.GetValue()) is not None
         if self.bulk_mode:
             tag = "All device settings" if self.batch_kind == "all" else "Selected settings"
             self.s3_summary_lbl.SetLabel(f"From: {self.main_label or '-'}  |  {tag} ({len(self.bulk_files)})")
@@ -784,19 +798,20 @@ class MainToAltSyncDialog(wx.Dialog):
         no_s3_accounts = (not alt_ready) and (not self._step3_choice_ids)
         if no_s3_accounts:
             self.s3_switch_btn.SetLabel("Choose Account")
-            self.s3_switch_btn.SetToolTip("No other saved accounts found — open Epic Games to choose a target account.")
+            update_tooltip(self, self.s3_switch_btn, "No other saved accounts found. Open Epic Games to choose a target account")
         else:
             self.s3_switch_btn.SetLabel("Switch Account (Browser)")
-            self.s3_switch_btn.SetToolTip("Opens Epic Games so you can sign in to the target account.")
+            update_tooltip(self, self.s3_switch_btn, "Open Epic Games to sign in to the target account")
         if not authed:
-            self.s3_current_lbl.SetLabel("Not signed in. Choose a target account below.")
+            self.s3_current_lbl.SetLabel("Not signed in. Choose a target account below")
         elif cur_id == self.main_account_id:
-            self.s3_current_lbl.SetLabel("Still signed in to the source account. Choose a different target below.")
+            self.s3_current_lbl.SetLabel("Still signed in to the source account. Choose a different target below")
         else:
             self.s3_current_lbl.SetLabel(f"Ready to copy to: {cur_label}")
         self.s3_use_current_btn.Enable((not busy) and alt_ready)
-        self.s3_use_current_btn.set_highlight((not busy) and alt_ready)
-        self.s3_switch_btn.set_highlight((not busy) and no_s3_accounts)
+        self.s3_use_current_btn.set_highlight((not busy) and alt_ready and (not s3_code_ready))
+        self.s3_switch_btn.set_highlight((not busy) and no_s3_accounts and (not s3_code_ready))
+        self.s3_signin_btn.set_highlight((not busy) and s3_code_ready)
         self.s3_choice.Enable((not busy) and bool(self._step3_choice_ids))
         self.s3_switch_btn.Enable(not busy)
         self.s3_login_btn.Enable(not busy)
@@ -806,10 +821,7 @@ class MainToAltSyncDialog(wx.Dialog):
         # Step 4
         on_alt = authed and cur_id == self.alt_account_id and cur_id != self.main_account_id
         can_upload = (not busy) and on_alt and (bool(self.bulk_files) if self.bulk_mode else bool(self.local_file_path))
-        self.s4_refresh_alt_btn.Enable((not busy) and on_alt and (not self.upload_done))
-        self.s4_backup_check.Enable(not busy)
-        self.s4_skip_identical_check.Enable(not busy)
-        self.s4_save_profile_btn.Enable(not busy and bool(self.main_account_id and self.alt_account_id))
+        self.s4_refresh_btn.Enable((not busy) and bool(self.main_account_id or self.alt_account_id) and (not self.upload_done))
         self.s4_back_btn.Show(not self.upload_done)
         self.s4_back_btn.Enable(not busy)
         self.s4_upload_btn.Show(not self.upload_done)
@@ -822,22 +834,30 @@ class MainToAltSyncDialog(wx.Dialog):
         self.s4_done_btn.Show(self.upload_done)
         self.s4_done_btn.Enable(not busy)
 
+        self.backup_restore_btn.Show(bool(scan_backups()))
         self._refresh_code_highlights()
         self._root_panel.Layout()
 
     def _lock_main_and_advance(self) -> None:
         snap = self.app.auth.get_session_snapshot()
-        if not snap.get("account_id"):
+        new_id = snap.get("account_id")
+        if not new_id:
             return
-        self.main_account_id = snap["account_id"]
+        # Preserve existing selections if user revisited Step 1 and kept the SAME source account
+        if new_id == self.main_account_id and (self._s2_file_names or self.bulk_files or self.local_file_path):
+            self._show_step(2)
+            return
+        self.main_account_id = new_id
         self.main_display_name = snap.get("display_name")
-        self.main_label = format_account_label(snap["account_id"], snap.get("display_name"))
+        self.main_label = format_account_label(new_id, snap.get("display_name"))
         self.local_file_path = None
         self.local_file_size = 0
         self.bulk_mode = False
         self.batch_kind = "single"
         self.bulk_files = []
-        self._refresh_s2_file_choices()
+        self._s2_checked_names = []
+        self._cached_main_for_choices = None
+        self._refresh_s2_file_choices(force_from_app=True)
         self.append_log(f"Source account selected: {self.main_label}")
         self._show_step(2)
 
@@ -850,12 +870,16 @@ class MainToAltSyncDialog(wx.Dialog):
             self.append_log("That's the same as your source account. Please choose a different account.")
             self._refresh_all_views()
             return
+        if cur_id == self.alt_account_id and not self.upload_done:
+            self._show_step(4)
+            return
         self.alt_account_id = cur_id
         self.alt_display_name = snap.get("display_name")
         self.alt_label = format_account_label(cur_id, snap.get("display_name"))
         self.alt_existing_file = None
         self.upload_done = False
         self.last_backup_path = None
+        self._cached_main_for_choices = None
         self._set_s4_result("", "fg")
         self.append_log(f"Target account selected: {self.alt_label}")
         self._show_step(4)
@@ -943,47 +967,63 @@ class MainToAltSyncDialog(wx.Dialog):
         self.append_log(f"Using file from PC: {basename} ({format_size(size)})")
         self._show_step(3)
 
+    def _stage_source_files(self, filenames: List[str], batch_kind: str) -> None:
+        source_id = self.main_account_id
+        if not source_id:
+            self.append_log("Choose a source account first")
+            return
+        if self.app.auth.get_credentials()[1] != source_id:
+            if not self.app.store.get_account(source_id):
+                self.append_log("Source account is no longer signed in. Please sign in again")
+                return
+            self._pending_reselect = (list(filenames), batch_kind)
+            self._awaiting_auth_for_step = 2
+            self.append_log("Switching back to source account to update your selection...")
+            self.app.switch_to_saved_account_by_id(source_id)
+            return
+        self.append_log(f"Preparing {len(filenames)} settings file(s) from {self.main_label}...")
+        self.app.start_wizard_bulk_download(
+            source_id,
+            filenames,
+            self.main_display_name or self.main_label or source_id,
+            batch_kind=batch_kind,
+            allow_restricted=(not self.app.filter_restricted),
+            backups_root=self._get_backup_base_dir(),
+        )
+
     def _on_s2_copy_selected(self, _event) -> None:
         if self.app._busy:
             return
         filenames = self._get_checked_s2_filenames()
         if not filenames:
-            self.append_log("Check at least one settings file first.")
+            self.append_log("Check at least one settings file first")
             return
-        source_id = self.main_account_id
-        if not source_id or self.app.auth.get_credentials()[1] != source_id:
-            self.append_log("Switch back to the source account before continuing.")
-            return
-        self.append_log(f"Preparing {len(filenames)} checked settings file(s) from {self.main_label}...")
-        self.app.start_wizard_bulk_download(
-            source_id,
-            filenames,
-            self.main_display_name or self.main_label or source_id,
-            batch_kind="selected",
-            allow_restricted=(not self.app.filter_restricted),
-            backups_root=self._get_backup_base_dir(),
-        )
+        self._stage_source_files(filenames, batch_kind="selected")
 
     def _on_s2_copy_all(self, _event) -> None:
         if self.app._busy:
             return
         filenames = list(self._s2_file_names)
         if not filenames:
-            self.append_log("No settings files found on the source account.")
+            self.append_log("No settings files found on the source account")
             return
-        source_id = self.main_account_id
-        if not source_id or self.app.auth.get_credentials()[1] != source_id:
-            self.append_log("Switch back to the source account before continuing.")
-            return
-        self.append_log(f"Preparing all {len(filenames)} device settings file(s) from {self.main_label}...")
-        self.app.start_wizard_bulk_download(
-            source_id,
-            filenames,
-            self.main_display_name or self.main_label or source_id,
-            batch_kind="all",
-            allow_restricted=(not self.app.filter_restricted),
-            backups_root=self._get_backup_base_dir(),
+        file_list_text = "\n".join(f"• {format_settings_file_label(fn)}" for fn in filenames)
+        msg = (
+            f"This will copy all {len(filenames)} device settings files from {self.main_label}:\n\n"
+            f"{file_list_text}\n\n"
+            "Do you want to continue?"
         )
+        with ThemedConfirmDialog(
+            self,
+            title="Copy All Device Settings",
+            message=msg,
+            mode=self.app.theme_mode,
+            confirm_label="Continue",
+            cancel_label="Go Back",
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_YES:
+                return
+        self._stage_source_files(filenames, batch_kind="all")
 
     def _on_s3_use_current(self, _event) -> None:
         if not self.app.auth.is_authenticated() or self.app._busy:
@@ -1017,49 +1057,14 @@ class MainToAltSyncDialog(wx.Dialog):
         else:
             self._awaiting_auth_for_step = None
 
-    def _on_s4_refresh_alt(self, _event) -> None:
-        self.app.on_refresh_files(None)
-
-    def _on_s4_save_profile(self, _event) -> None:
-        if not self.main_account_id or not self.alt_account_id:
+    def _on_s4_refresh_status(self, _event) -> None:
+        if self.app._busy:
             return
-        default_name = f"{self.main_display_name or self.main_account_id} → {self.alt_display_name or self.alt_account_id}"
-        with ThemedTextPromptDialog(
-            self,
-            title="Save Sync Shortcut",
-            message=(
-                f"Name this shortcut (automatically expires in {DEFAULT_PROFILE_TTL_DAYS} days "
-                "or when either account needs to sign in again):"
-            ),
-            default_value=default_name,
-            mode=self.app.theme_mode,
-            ok_label="Save Shortcut",
-        ) as dlg:
-            if dlg.ShowModal() != wx.ID_OK:
-                return
-            name = dlg.GetValue().strip() or default_name
-
-        src_rec = self.app.store.get_account(self.main_account_id) or {}
-        tgt_rec = self.app.store.get_account(self.alt_account_id) or {}
-        filenames = [fn for _, fn in self.bulk_files] if self.bulk_mode else [self.local_filename]
-        mode = self.batch_kind if self.bulk_mode else "single"
-        saved, err = self.app.profiles.save_profile(
-            name=name,
-            source_account_id=self.main_account_id,
-            source_display_name=self.main_display_name or src_rec.get("display_name"),
-            target_account_id=self.alt_account_id,
-            target_display_name=self.alt_display_name or tgt_rec.get("display_name"),
-            mode=mode,
-            filenames=filenames,
-            backup_target=bool(self.s4_backup_check.GetValue()),
-            ttl_days=DEFAULT_PROFILE_TTL_DAYS,
-            source_refresh_expires_at=src_rec.get("refresh_expires_at"),
-            target_refresh_expires_at=tgt_rec.get("refresh_expires_at"),
+        self.append_log("Refreshing source and target account status...")
+        self.app.start_refresh_source_and_target(
+            source_id=self.main_account_id,
+            target_id=self.alt_account_id,
         )
-        if saved:
-            self.append_log(f"💾 Saved shortcut '{saved['name']}'.")
-        elif err:
-            self.append_log(f"⚠️ Could not save shortcut: {err}")
 
     def _on_s4_upload(self, _event) -> None:
         if self.app._busy or self.upload_done:
@@ -1067,18 +1072,51 @@ class MainToAltSyncDialog(wx.Dialog):
         if self.bulk_mode:
             missing = [filename for path, filename in self.bulk_files if not os.path.isfile(path)]
             if missing:
-                self.append_log(f"File is missing: {format_settings_file_label(missing[0])}. Go back to Step 2 and try again.")
+                self.append_log(f"File is missing: {format_settings_file_label(missing[0])}. Go back to Choose Settings and try again")
                 return
         elif not self.local_file_path or not os.path.isfile(self.local_file_path):
-            self.append_log("File is missing. Go back to Step 2 and choose it again.")
+            self.append_log("File is missing. Go back to Choose Settings and select it again")
             return
         cur_id = self.app.auth.get_credentials()[1]
         if cur_id != self.alt_account_id or cur_id == self.main_account_id:
-            self.append_log("Wrong account active. Please make sure you are signed in to the target account.")
+            self.append_log("Wrong account active. Please sign in to the target account first")
             return
 
-        backup_alt = bool(self.s4_backup_check.GetValue())
-        skip_identical = bool(self.s4_skip_identical_check.GetValue())
+        default_name = f"{self.main_display_name or self.main_account_id} to {self.alt_display_name or self.alt_account_id}"
+        with ThemedSyncOptionsDialog(
+            self,
+            target_label=self.alt_label or self.alt_account_id or "target account",
+            default_preset_name=default_name,
+            mode=self.app.theme_mode,
+        ) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            backup_alt, save_preset, preset_name = dlg.get_options()
+
+        if save_preset and self.main_account_id and self.alt_account_id:
+            src_rec = self.app.store.get_account(self.main_account_id) or {}
+            tgt_rec = self.app.store.get_account(self.alt_account_id) or {}
+            filenames = [fn for _, fn in self.bulk_files] if self.bulk_mode else [self.local_filename]
+            mode = self.batch_kind if self.bulk_mode else "single"
+            saved, err = self.app.profiles.save_profile(
+                name=preset_name or default_name,
+                source_account_id=self.main_account_id,
+                source_display_name=self.main_display_name or src_rec.get("display_name"),
+                target_account_id=self.alt_account_id,
+                target_display_name=self.alt_display_name or tgt_rec.get("display_name"),
+                mode=mode,
+                filenames=filenames,
+                backup_target=backup_alt,
+                ttl_days=DEFAULT_PROFILE_TTL_DAYS,
+                source_refresh_expires_at=src_rec.get("refresh_expires_at"),
+                target_refresh_expires_at=tgt_rec.get("refresh_expires_at"),
+            )
+            self.app._update_optional_buttons()
+            if saved:
+                self.append_log(f"Saved preset '{saved['name']}'")
+            elif err:
+                self.append_log(f"Could not save preset: {err}")
+
         alt_existing_name = (
             str(self.alt_existing_file.get("uniqueFilename"))
             if self.alt_existing_file and self.alt_existing_file.get("uniqueFilename")
@@ -1101,7 +1139,7 @@ class MainToAltSyncDialog(wx.Dialog):
             target_label=self.alt_label or self.alt_account_id or "Target account",
             source_display_name=self.main_display_name,
             target_display_name=self.alt_display_name,
-            skip_identical=skip_identical,
+            skip_identical=True,
             allow_restricted=(not self.app.filter_restricted),
             backups_root=self._get_backup_base_dir(),
         )
@@ -1114,6 +1152,10 @@ class MainToAltSyncDialog(wx.Dialog):
 
     def on_app_event(self, kind: str, payload: Optional[Dict] = None) -> None:
         data = payload or {}
+        if kind == "accounts_changed":
+            self._cached_account_key = None
+            self._refresh_all_views()
+            return
         if kind == "progress":
             self.set_progress(int(data.get("current", 0)), int(data.get("total", 0)))
             return
@@ -1123,6 +1165,17 @@ class MainToAltSyncDialog(wx.Dialog):
             if target_step == 1:
                 self._awaiting_list_for_step = 1
                 self.append_log("Signed in. Loading settings files...")
+            elif target_step == 2 and self._pending_reselect:
+                files, kind = self._pending_reselect
+                self._pending_reselect = None
+                self.app.start_wizard_bulk_download(
+                    self.main_account_id or "",
+                    files,
+                    self.main_display_name or self.main_label or "source",
+                    batch_kind=kind,
+                    allow_restricted=(not self.app.filter_restricted),
+                    backups_root=self._get_backup_base_dir(),
+                )
             elif target_step == 3:
                 cur_id = self.app.auth.get_credentials()[1]
                 if cur_id == self.main_account_id:
@@ -1157,8 +1210,11 @@ class MainToAltSyncDialog(wx.Dialog):
                 self.bulk_mode = True
                 self.batch_kind = str(data.get("batch_kind") or "all")
                 self.bulk_files = list(data.get("files", []))
+                self._s2_checked_names = [fn for _, fn in self.bulk_files]
                 self.local_file_path = None
                 self.local_file_size = 0
+                if self.batch_kind == "all":
+                    self.s2_checklist.set_all_checked(True)
                 self.append_log(
                     f"Ready to copy {len(self.bulk_files)} settings file(s) from {self.main_label}."
                 )

@@ -46,24 +46,52 @@ def get_app_base_dir() -> Path:
     return here.parent
 
 
+def get_config_dir() -> Path:
+    """Return the config folder next to the script/executable (never AppData)."""
+    return get_app_base_dir() / "config"
+
+
 def get_default_store_path() -> Path:
-    """Save accounts.json in the same folder as this script (or executable if frozen)."""
-    return get_app_base_dir() / "accounts.json"
+    """Save accounts.json inside the config folder next to this script (or executable if frozen)."""
+    return get_config_dir() / "accounts.json"
 
 
 def get_backups_dir() -> Path:
-    """Return the default backups folder next to accounts.json."""
-    return get_app_base_dir() / "backups"
+    """Return the default backups folder inside the config folder."""
+    return get_config_dir() / "backups"
 
 
 def get_settings_path() -> Path:
-    """Return settings.json path next to accounts.json."""
-    return get_app_base_dir() / "settings.json"
+    """Return settings.json path inside the config folder."""
+    return get_config_dir() / "settings.json"
 
 
 def get_profiles_path() -> Path:
-    """Return sync_profiles.json path next to accounts.json."""
-    return get_app_base_dir() / "sync_profiles.json"
+    """Return sync_profiles.json path inside the config folder."""
+    return get_config_dir() / "sync_profiles.json"
+
+
+def migrate_legacy_root_files() -> List[str]:
+    """Update-friendly migration: copy legacy root config files into config/ if not already there.
+
+    Never deletes or modifies the original files in the root folder.
+    """
+    import shutil
+
+    base = get_app_base_dir()
+    cfg = get_config_dir()
+    migrated: List[str] = []
+    for name in ("accounts.json", "settings.json", "sync_profiles.json"):
+        old_path = base / name
+        new_path = cfg / name
+        if old_path.is_file() and not new_path.is_file():
+            try:
+                cfg.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(old_path, new_path)
+                migrated.append(name)
+            except OSError:
+                pass
+    return migrated
 
 
 def ensure_stdio_streams() -> None:

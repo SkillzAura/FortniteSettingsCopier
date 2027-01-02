@@ -2,10 +2,16 @@
 
 from typing import Dict, Tuple
 
+APP_VERSION: str = "v1.1"
+GITHUB_LATEST_RELEASE_URL: str = (
+    "https://api.github.com/repos/SkillzAura/FortniteSettingsCopier/releases/latest"
+)
+UPDATE_TIMEOUT: int = 5  # seconds
+
 DEFAULT_TIMEOUT: Tuple[int, int] = (10, 30)  # (connect timeout, read timeout) in seconds
 REVOKE_TIMEOUT: Tuple[int, int] = (3, 5)
 SWITCH_ACCOUNT_MODE: str = "switch_account"
-SESSION_EXPIRED_STATUS: str = "Session expired. Click Switch Account (Browser)."
+SESSION_EXPIRED_STATUS: str = "Account login expired"
 AUTH_STATUS_401_MARKER: str = "Status: 401"
 
 # Download/upload safety caps

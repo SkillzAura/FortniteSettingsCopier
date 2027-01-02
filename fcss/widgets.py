@@ -322,6 +322,7 @@ class FlatButton(wx.Panel):
         dc.DrawRectangle(0, 0, w, h)
 
         t = self._t
+        is_light = t.get("bg", "").upper().startswith("#F")
         pen_width = 1
         if not self.IsEnabled():
             bg = wx.Colour(t["disabled_bg"])
@@ -335,13 +336,20 @@ class FlatButton(wx.Panel):
             bg_hex = t["accent_press"] if self._pressed else (t["accent_hover"] if self._hover else t["accent"])
             bg = wx.Colour(bg_hex)
             fg = wx.Colour(t["accent_text"])
-            border = _blend_hex(t["accent"], "#FFFFFF", 0.35) if self._highlighted else None
-            pen_width = 2 if self._highlighted else 1
+            if self._highlighted:
+                border = wx.Colour("#000000") if is_light else _blend_hex(t["accent"], "#FFFFFF", 0.35)
+                pen_width = 2
+            else:
+                border = None
         else:
             bg_hex = t["btn_press"] if self._pressed else (t["btn_hover"] if self._hover else t["btn_bg"])
             if self._highlighted and not self._pressed:
-                bg = _blend_hex(bg_hex, t["accent"], 0.22 if self._hover else 0.14)
-                border = wx.Colour(t["accent"])
+                if is_light:
+                    bg = _blend_hex(bg_hex, "#000000", 0.12 if self._hover else 0.06)
+                    border = wx.Colour("#000000")
+                else:
+                    bg = _blend_hex(bg_hex, t["accent"], 0.22 if self._hover else 0.14)
+                    border = wx.Colour(t["accent"])
                 pen_width = 2
             else:
                 bg = wx.Colour(bg_hex)
@@ -562,6 +570,210 @@ class ThemedConfirmDialog(wx.Dialog):
         event.Skip()
 
 
+class UpdateAvailableDialog(wx.Dialog):
+    """Minimal theme-matched dialog shown when a newer GitHub release is available."""
+
+    ACTION_UPDATE = 1
+    ACTION_SKIP = 2
+    ACTION_OPEN_PAGE = 3
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        current_version: str,
+        latest_tag: str,
+        has_asset: bool,
+        mode: str,
+    ):
+        super().__init__(parent, title="Update Available", style=wx.DEFAULT_DIALOG_STYLE)
+        from fcss.theme import apply_theme
+
+        t = THEMES[mode]
+        self.SetIcon(create_app_icon(32))
+        root = wx.Panel(self)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        msg = (
+            f"A newer version of FortniteSettingsCopier is available\n\n"
+            f"Current version: {current_version}\n"
+            f"Latest version: {latest_tag}"
+        )
+        lbl = wx.StaticText(root, label=msg)
+        lbl.Wrap(400)
+        sizer.Add(lbl, 0, wx.ALL, 16)
+
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        open_btn = FlatButton(root, "Open Release Page", t, pad_x=12, pad_y=6)
+        open_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(self.ACTION_OPEN_PAGE))
+        skip_btn = FlatButton(root, "Skip", t, pad_x=14, pad_y=6)
+        skip_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(self.ACTION_SKIP))
+        btn_row.Add(open_btn, 0, wx.RIGHT, 8)
+        btn_row.AddStretchSpacer(1)
+        btn_row.Add(skip_btn, 0, wx.RIGHT, 8)
+
+        if has_asset:
+            update_btn = FlatButton(root, "Update Now", t, variant="accent", pad_x=14, pad_y=6)
+            update_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(self.ACTION_UPDATE))
+            btn_row.Add(update_btn, 0)
+
+        sizer.Add(btn_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 14)
+
+        root.SetSizer(sizer)
+        outer = wx.BoxSizer(wx.VERTICAL)
+        outer.Add(root, 1, wx.EXPAND)
+        self.SetSizerAndFit(outer)
+        self.SetMinSize((420, 160))
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char)
+        apply_theme(self, mode)
+        self.CentreOnParent()
+
+    def _on_char(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(self.ACTION_SKIP)
+            return
+        event.Skip()
+
+
+class ThemedChoiceDialog(wx.Dialog):
+    """Theme-matched 3-button popup (e.g. Back Up & Continue / Skip Backup / Cancel)."""
+
+    CHOICE_PRIMARY = 1
+    CHOICE_SECONDARY = 2
+    CHOICE_CANCEL = 0
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        title: str,
+        message: str,
+        mode: str,
+        primary_label: str = "Yes",
+        secondary_label: str = "No",
+        cancel_label: str = "Cancel",
+    ):
+        super().__init__(parent, title=title, style=wx.DEFAULT_DIALOG_STYLE)
+        from fcss.theme import apply_theme
+
+        t = THEMES[mode]
+        root = wx.Panel(self)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        lbl = wx.StaticText(root, label=message)
+        lbl.Wrap(420)
+        sizer.Add(lbl, 0, wx.ALL, 16)
+
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        btn_row.AddStretchSpacer(1)
+        cancel_btn = FlatButton(root, cancel_label, t, pad_x=12, pad_y=6)
+        cancel_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(self.CHOICE_CANCEL))
+        sec_btn = FlatButton(root, secondary_label, t, pad_x=12, pad_y=6)
+        sec_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(self.CHOICE_SECONDARY))
+        pri_btn = FlatButton(root, primary_label, t, variant="accent", pad_x=14, pad_y=6)
+        pri_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(self.CHOICE_PRIMARY))
+        btn_row.Add(cancel_btn, 0, wx.RIGHT, 8)
+        btn_row.Add(sec_btn, 0, wx.RIGHT, 8)
+        btn_row.Add(pri_btn, 0)
+        sizer.Add(btn_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 14)
+
+        root.SetSizer(sizer)
+        outer = wx.BoxSizer(wx.VERTICAL)
+        outer.Add(root, 1, wx.EXPAND)
+        self.SetSizerAndFit(outer)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char)
+        apply_theme(self, mode)
+        self.CentreOnParent()
+
+    def _on_char(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(self.CHOICE_CANCEL)
+            return
+        event.Skip()
+
+
+class ThemedSyncOptionsDialog(wx.Dialog):
+    """Theme-matched popup asking backup & save-preset choices before Copy Settings to Target."""
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        target_label: str,
+        default_preset_name: str,
+        mode: str,
+    ):
+        super().__init__(parent, title="Copy Settings to Target", style=wx.DEFAULT_DIALOG_STYLE)
+        from fcss.theme import apply_theme, border_wrap
+
+        t = THEMES[mode]
+        root = wx.Panel(self)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        lbl = wx.StaticText(root, label=f"Before copying settings to {target_label}:")
+        lbl.Wrap(440)
+        sizer.Add(lbl, 0, wx.ALL, 14)
+
+        self.backup_cb = ThemedCheckBox(root, label="Back up target files before replacing (Recommended)")
+        self.backup_cb.SetValue(True)
+        sizer.Add(self.backup_cb, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
+
+        self.preset_cb = ThemedCheckBox(root, label="Save this setup as a preset")
+        self.preset_cb.SetValue(False)
+        self.preset_cb.Bind(wx.EVT_CHECKBOX, self._on_preset_toggle)
+        sizer.Add(self.preset_cb, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
+
+        self._name_row = wx.Panel(root)
+        nr_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        nr_lbl = wx.StaticText(self._name_row, label="Preset name")
+        self.preset_name_input = wx.TextCtrl(
+            self._name_row, value=default_preset_name, style=wx.TE_PROCESS_ENTER | wx.BORDER_NONE
+        )
+        self.preset_name_input.Bind(wx.EVT_TEXT_ENTER, lambda _e: self.EndModal(wx.ID_OK))
+        nr_sizer.Add(nr_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        nr_sizer.Add(border_wrap(self._name_row, self.preset_name_input), 1, wx.ALIGN_CENTER_VERTICAL)
+        self._name_row.SetSizer(nr_sizer)
+        self._name_row.Hide()
+        sizer.Add(self._name_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 14)
+
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        btn_row.AddStretchSpacer(1)
+        cancel_btn = FlatButton(root, "Cancel", t, pad_x=14, pad_y=6)
+        cancel_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(wx.ID_CANCEL))
+        ok_btn = FlatButton(root, "Copy Now", t, variant="accent", pad_x=18, pad_y=6)
+        ok_btn.Bind(wx.EVT_BUTTON, lambda _e: self.EndModal(wx.ID_OK))
+        btn_row.Add(cancel_btn, 0, wx.RIGHT, 8)
+        btn_row.Add(ok_btn, 0)
+        sizer.Add(btn_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 14)
+
+        root.SetSizer(sizer)
+        outer = wx.BoxSizer(wx.VERTICAL)
+        outer.Add(root, 1, wx.EXPAND)
+        self._outer_root = root
+        self.SetSizerAndFit(outer)
+        self.SetMinSize((460, 200))
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char)
+        bind_themed_text_context_menus(self, lambda: mode)
+        apply_theme(self, mode)
+        self.CentreOnParent()
+
+    def _on_preset_toggle(self, _evt: wx.CommandEvent) -> None:
+        show = self.preset_cb.GetValue()
+        self._name_row.Show(show)
+        self._outer_root.Layout()
+        self.Fit()
+        self.CentreOnParent()
+
+    def get_options(self) -> Tuple[bool, bool, str]:
+        return (
+            bool(self.backup_cb.GetValue()),
+            bool(self.preset_cb.GetValue()),
+            self.preset_name_input.GetValue().strip(),
+        )
+
+    def _on_char(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(wx.ID_CANCEL)
+            return
+        event.Skip()
+
+
 class ThemedTextPromptDialog(wx.Dialog):
     """Theme-matched text input dialog replacing native OS wx.TextEntryDialog."""
 
@@ -721,26 +933,83 @@ class ThemedTooltipPopup(wx.PopupWindow):
         dc.DrawRectangle(0, 0, w, h)
 
 
-class ThemedTooltipManager:
-    """Reliable top-level hover tooltip manager (works on FlatButton, ThemedCheckBox, AND disabled controls!)."""
+def create_app_icon(size: int = 32) -> wx.Icon:
+    """Create a crisp modern vector app icon (rounded indigo badge with overlapping sync arrows)."""
+    bmp = wx.Bitmap(size, size, 32)
+    dc = wx.MemoryDC(bmp)
+    dc.SetBackground(wx.Brush(wx.Colour(0, 0, 0, 0), wx.BRUSHSTYLE_TRANSPARENT))
+    dc.Clear()
+    gc = wx.GraphicsContext.Create(dc)
+    if gc:
+        # Rounded badge background
+        grad = gc.CreateLinearGradientBrush(0, 0, size, size, wx.Colour("#6366F1"), wx.Colour("#4338CA"))
+        gc.SetBrush(grad)
+        gc.SetPen(wx.Pen(wx.Colour("#818CF8"), max(1, int(round(size * 0.04)))))
+        margin = size * 0.06
+        radius = size * 0.24
+        gc.DrawRoundedRectangle(margin, margin, size - margin * 2, size - margin * 2, radius)
 
-    POLL_MS = 140
-    SHOW_DELAY_MS = 450
+        # Two clean overlapping copy/sync chevrons in white
+        pen = wx.GraphicsPenInfo(wx.Colour("#FFFFFF")).Width(max(1.8, size * 0.09)).Cap(wx.CAP_ROUND).Join(wx.JOIN_ROUND)
+        gc.SetPen(gc.CreatePen(pen))
+        gc.SetBrush(wx.TRANSPARENT_BRUSH)
+
+        # Top-right arrow
+        path1 = gc.CreatePath()
+        path1.MoveToPoint(size * 0.28, size * 0.39)
+        path1.AddLineToPoint(size * 0.68, size * 0.39)
+        path1.MoveToPoint(size * 0.56, size * 0.27)
+        path1.AddLineToPoint(size * 0.69, size * 0.39)
+        path1.AddLineToPoint(size * 0.56, size * 0.51)
+        gc.StrokePath(path1)
+
+        # Bottom-left arrow
+        path2 = gc.CreatePath()
+        path2.MoveToPoint(size * 0.72, size * 0.63)
+        path2.AddLineToPoint(size * 0.32, size * 0.63)
+        path2.MoveToPoint(size * 0.44, size * 0.51)
+        path2.AddLineToPoint(size * 0.31, size * 0.63)
+        path2.AddLineToPoint(size * 0.44, size * 0.75)
+        gc.StrokePath(path2)
+        del gc
+    dc.SelectObject(wx.NullBitmap)
+    icon = wx.Icon()
+    icon.CopyFromBitmap(bmp)
+    return icon
+
+
+class ThemedTooltipManager:
+    """Reliable hover tooltip manager: shows only when mouse is still, hides immediately when moving."""
+
+    POLL_MS = 90
+    SHOW_DELAY_MS = 500
 
     def __init__(self, top_window: wx.Window, tips: List[Tuple[wx.Window, str]], get_mode: Callable[[], str]):
         self._top = top_window
-        self._tips = tips
+        self._tips: Dict[wx.Window, str] = {ctrl: text for ctrl, text in tips}
         self._get_mode = get_mode
         self._timer = wx.Timer(top_window)
         self._hover_ctrl: Optional[wx.Window] = None
         self._hover_text: str = ""
-        self._hover_elapsed: int = 0
+        self._still_elapsed: int = 0
+        self._last_pt: Optional[wx.Point] = None
         self._popup: Optional[ThemedTooltipPopup] = None
 
         top_window.Bind(wx.EVT_TIMER, self._on_tick, self._timer)
         top_window.Bind(wx.EVT_ACTIVATE, self._on_activate)
         top_window.Bind(wx.EVT_WINDOW_DESTROY, self._on_destroy)
         self._timer.Start(self.POLL_MS)
+
+    def set_tip(self, ctrl: wx.Window, text: str) -> None:
+        """Update or clear a tooltip without re-enabling native OS white tooltips."""
+        if text:
+            self._tips[ctrl] = text
+        else:
+            self._tips.pop(ctrl, None)
+        if self._hover_ctrl is ctrl:
+            self._hover_text = text
+            if not text:
+                self._hide()
 
     def _on_activate(self, evt: wx.ActivateEvent) -> None:
         if not evt.GetActive():
@@ -762,7 +1031,7 @@ class ThemedTooltipManager:
         best_ctrl: Optional[wx.Window] = None
         best_text = ""
         best_area = 10**12
-        for ctrl, text in self._tips:
+        for ctrl, text in list(self._tips.items()):
             try:
                 if not ctrl or not ctrl.IsShownOnScreen():
                     continue
@@ -774,7 +1043,7 @@ class ThemedTooltipManager:
                         best_ctrl = ctrl
                         best_text = text
             except RuntimeError:
-                continue
+                self._tips.pop(ctrl, None)
         return best_ctrl, best_text
 
     def _on_tick(self, _evt: wx.TimerEvent) -> None:
@@ -793,17 +1062,26 @@ class ThemedTooltipManager:
             self._reset()
             return
 
+        # Hide immediately whenever the mouse moves; only show while stationary
+        if self._last_pt is not None and (abs(pt.x - self._last_pt.x) > 1 or abs(pt.y - self._last_pt.y) > 1):
+            self._last_pt = wx.Point(pt.x, pt.y)
+            self._still_elapsed = 0
+            self._hide()
+            self._hover_ctrl = None
+            return
+        self._last_pt = wx.Point(pt.x, pt.y)
+
         ctrl, text = self._find_target_at(pt)
         if ctrl is not self._hover_ctrl:
             self._hide()
             self._hover_ctrl = ctrl
             self._hover_text = text
-            self._hover_elapsed = 0
+            self._still_elapsed = 0
             return
 
-        if ctrl is not None:
-            self._hover_elapsed += self.POLL_MS
-            if self._hover_elapsed >= self.SHOW_DELAY_MS and self._popup is None:
+        if ctrl is not None and text:
+            self._still_elapsed += self.POLL_MS
+            if self._still_elapsed >= self.SHOW_DELAY_MS and self._popup is None:
                 self._show(ctrl, self._hover_text, pt)
 
     def _show(self, ctrl: wx.Window, text: str, mouse_pt: wx.Point) -> None:
@@ -814,9 +1092,9 @@ class ThemedTooltipManager:
             size = popup.GetSize()
             x = mouse_pt.x + 12
             y = mouse_pt.y + 18
-            display = wx.Display(ctrl)
-            if display.IsOk():
-                area = display.GetClientArea()
+            disp_idx = wx.Display.GetFromWindow(ctrl)
+            if disp_idx != wx.NOT_FOUND:
+                area = wx.Display(disp_idx).GetClientArea()
                 if x + size.width > area.x + area.width:
                     x = max(area.x, area.x + area.width - size.width - 4)
                 if y + size.height > area.y + area.height:
@@ -824,7 +1102,7 @@ class ThemedTooltipManager:
             popup.SetPosition(wx.Point(x, y))
             popup.Show()
             popup.Raise()
-        except RuntimeError:
+        except Exception:
             self._popup = None
 
     def _hide(self) -> None:
@@ -839,8 +1117,121 @@ class ThemedTooltipManager:
     def _reset(self) -> None:
         self._hover_ctrl = None
         self._hover_text = ""
-        self._hover_elapsed = 0
+        self._still_elapsed = 0
         self._hide()
+
+
+def update_tooltip(top_window: wx.Window, ctrl: wx.Window, text: str) -> None:
+    """Safely update a control's themed tooltip without triggering native OS white tooltips."""
+    mgr = getattr(top_window, "_tooltip_manager", None)
+    if mgr is not None:
+        mgr.set_tip(ctrl, text)
+        ctrl.SetToolTip(None)
+    else:
+        ctrl.SetToolTip(text)
+
+
+class StepTab(wx.Panel):
+    """Fixed-width clickable rounded tab pill for Sync Guide navigation (never shifts layout!)."""
+
+    def __init__(self, parent: wx.Window, label: str, theme: Dict[str, str], on_click: Callable[[], None]):
+        super().__init__(parent, style=wx.FULL_REPAINT_ON_RESIZE)
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self._base_label = label
+        self._label = label
+        self._t = theme
+        self._on_click = on_click
+        self._state = "locked"  # "active", "done", "ready", "locked"
+        self._hover = False
+        # Compute constant width ONCE using widest possible label ("✓ " + bold)
+        dc = wx.ClientDC(self)
+        font = self.GetFont()
+        font.SetWeight(wx.FONTWEIGHT_BOLD)
+        dc.SetFont(font)
+        tw, th = dc.GetTextExtent(f"✓ {label}")
+        self._fixed_size = wx.Size(tw + 26, max(30, th + 12))
+        self.SetMinSize(self._fixed_size)
+        self.SetMaxSize(self._fixed_size)
+
+        self.Bind(wx.EVT_PAINT, self._on_paint)
+        self.Bind(wx.EVT_ENTER_WINDOW, self._on_enter)
+        self.Bind(wx.EVT_LEAVE_WINDOW, self._on_leave)
+        self.Bind(wx.EVT_LEFT_UP, self._on_up)
+
+    def set_state(self, state: str, label: Optional[str] = None) -> None:
+        if label is not None:
+            self._label = label
+        self._state = state
+        clickable = state in ("done", "ready")
+        self.SetCursor(wx.Cursor(wx.CURSOR_HAND if clickable else wx.CURSOR_ARROW))
+        self.Refresh()
+
+    def set_theme(self, theme: Dict[str, str]) -> None:
+        self._t = theme
+        self.Refresh()
+
+    def DoGetBestSize(self) -> wx.Size:
+        return self._fixed_size
+
+    def _on_enter(self, evt: wx.MouseEvent) -> None:
+        self._hover = True
+        self.Refresh()
+        evt.Skip()
+
+    def _on_leave(self, evt: wx.MouseEvent) -> None:
+        self._hover = False
+        self.Refresh()
+        evt.Skip()
+
+    def _on_up(self, evt: wx.MouseEvent) -> None:
+        if self._state in ("done", "ready"):
+            self._on_click()
+        evt.Skip()
+
+    def _on_paint(self, _evt: wx.PaintEvent) -> None:
+        dc = wx.AutoBufferedPaintDC(self)
+        w, h = self.GetClientSize()
+        if w <= 2 or h <= 2:
+            return
+        parent_bg = self.GetParent().GetBackgroundColour()
+        dc.SetBrush(wx.Brush(parent_bg))
+        dc.SetPen(wx.TRANSPARENT_PEN)
+        dc.DrawRectangle(0, 0, w, h)
+
+        t = self._t
+        font = self.GetFont()
+        if self._state == "active":
+            bg = wx.Colour(t["accent"])
+            fg = wx.Colour(t["accent_text"])
+            border = None
+            font.SetWeight(wx.FONTWEIGHT_BOLD)
+        elif self._state == "done":
+            bg = _blend_hex(t["btn_bg"], t["ok"], 0.16 if self._hover else 0.08)
+            fg = wx.Colour(t["ok"])
+            border = wx.Colour(t["ok"] if self._hover else t["border"])
+            font.SetWeight(wx.FONTWEIGHT_NORMAL)
+        elif self._state == "ready":
+            bg = wx.Colour(t["btn_hover"] if self._hover else t["btn_bg"])
+            fg = wx.Colour(t["fg"])
+            border = wx.Colour(t["accent"] if self._hover else t["btn_border"])
+            font.SetWeight(wx.FONTWEIGHT_NORMAL)
+        else:
+            bg = wx.Colour(t["disabled_bg"])
+            fg = wx.Colour(t["disabled_text"])
+            border = wx.Colour(t["border"])
+            font.SetWeight(wx.FONTWEIGHT_NORMAL)
+
+        gc = wx.GraphicsContext.Create(dc)
+        if gc:
+            gc.SetBrush(wx.Brush(bg))
+            gc.SetPen(wx.Pen(border, 1) if border else wx.TRANSPARENT_PEN)
+            gc.DrawRoundedRectangle(0.5 if border else 0, 0.5 if border else 0, w - (1 if border else 0), h - (1 if border else 0), 6)
+            del gc
+
+        dc.SetFont(font)
+        tw, th = dc.GetTextExtent(self._label)
+        dc.SetTextForeground(fg)
+        dc.DrawText(self._label, (w - tw) // 2, (h - th) // 2)
 
 
 def bind_themed_tooltips(window: wx.Window, get_mode: Callable[[], str]) -> None:

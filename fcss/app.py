@@ -1,17 +1,17 @@
-"""Main application frame for Fortnite Cloud Settings Sync (v6)."""
+"""Main application frame for FortniteSettingsCopier."""
 
 from datetime import datetime
 import os
 from pathlib import Path
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 import webbrowser
 
 import wx
 
-from fcss import __app_name__, __version__
+from fcss import __app_name__
 from fcss.cloud_storage import FortniteCloudStorage
-from fcss.constants import SESSION_EXPIRED_STATUS, THEMES
+from fcss.constants import APP_VERSION, SESSION_EXPIRED_STATUS, THEMES
 from fcss.dialogs import BackupRestoreDialog, SyncProfilesDialog
 from fcss.epic_auth import EpicGamesAuth
 from fcss.store import AccountStore, PreferencesStore, SyncProfileStore
@@ -24,6 +24,12 @@ from fcss.theme import (
     make_log_font,
     rerender_colored_log,
 )
+from fcss.updater import (
+    check_latest_release,
+    download_and_replace_script,
+    get_running_script_path,
+    relaunch_script,
+)
 from fcss.utils import (
     ensure_stdio_streams,
     extract_code_from_input,
@@ -31,7 +37,6 @@ from fcss.utils import (
     format_account_label,
     format_api_date,
     format_local_time,
-    format_session_expiry,
     format_settings_file_label,
     format_size,
     get_backups_dir,
@@ -40,9 +45,11 @@ from fcss.utils import (
     init_locale_once,
     is_auth_expired_error,
     make_backup_path,
+    migrate_legacy_root_files,
     parse_log_message,
     safe_join_directory,
     sanitize_local_filename,
+    scan_backups,
     write_backup_metadata,
 )
 from fcss.widgets import (
@@ -50,9 +57,12 @@ from fcss.widgets import (
     ListHeaderBar,
     ThemedCard,
     ThemedCheckBox,
+    ThemedChoiceDialog,
     ThemedConfirmDialog,
+    UpdateAvailableDialog,
     bind_themed_text_context_menus,
     bind_themed_tooltips,
+    create_app_icon,
 )
 
 
@@ -62,10 +72,11 @@ class FortniteCloudApp(wx.Frame):
     FILE_COLS = [("Filename", 420), ("Size", 110), ("Modified (Local)", 220)]
 
     def __init__(self):
+        self._migrated_files = migrate_legacy_root_files()
         self.prefs = PreferencesStore()
         saved_w = max(900, int(self.prefs.get("window_width", 980)))
         saved_h = max(680, int(self.prefs.get("window_height", 770)))
-        super().__init__(None, title=f"{__app_name__} v{__version__}", size=(saved_w, saved_h))
+        super().__init__(None, title=f"{__app_name__} {APP_VERSION}", size=(saved_w, saved_h))
 
         self.store = AccountStore()
         self.profiles = SyncProfileStore()
@@ -74,6 +85,8 @@ class FortniteCloudApp(wx.Frame):
         self.cloud_files: List[Dict] = []
         self._visible_files: List[Dict] = []
         self.filter_restricted: bool = bool(self.prefs.get("filter_restricted", True))
+        self.auto_update: bool = bool(self.prefs.get("auto_update", True))
+        self._skipped_update_tags: Set[str] = set()
         self.backup_on_upload: bool = bool(self.prefs.get("backup_on_manual_upload", True))
         self._sort_col: int = 0
         self._sort_asc: bool = True
@@ -93,9 +106,7 @@ class FortniteCloudApp(wx.Frame):
             self.theme_mode = "dark" if is_windows_dark_mode() else "light"
         self._log_history: List[Tuple[str, str, str, str]] = []
 
-        icon = wx.ArtProvider.GetIcon(wx.ART_INFORMATION, wx.ART_FRAME_ICON)
-        if icon.IsOk():
-            self.SetIcon(icon)
+        self.SetIcon(create_app_icon(32))
 
         self.create_ui()
         self.SetMinSize((900, 680))
@@ -106,6 +117,8 @@ class FortniteCloudApp(wx.Frame):
         self.Show()
 
         wx.CallAfter(self.start_auto_load)
+        if self.auto_update:
+            threading.Thread(target=self._check_for_updates_worker, daemon=True).start()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         """Keyboard shortcuts (intentionally NO Delete keybind to prevent misclicks)."""
@@ -138,15 +151,21 @@ class FortniteCloudApp(wx.Frame):
         self._main_panel = panel
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # Top header bar with Theme toggle isolated at the top right
+        # Top header bar with Backup / Restore and Theme toggle on the top right
         header_row = wx.BoxSizer(wx.HORIZONTAL)
         description = wx.StaticText(
             panel,
             label=(
-                "Copy Fortnite cloud settings between Epic accounts safely.  "
-                "Shortcuts: F5 Refresh · Ctrl+S Download · Ctrl+U Upload"
+                "Copy Fortnite cloud settings between Epic accounts safely  "
+                "F5 Refresh · Ctrl+S Download · Ctrl+U Upload"
             ),
         )
+        self.backup_restore_btn = FlatButton(panel, "Backup / Restore", t, pad_x=12, pad_y=4)
+        self.backup_restore_btn.SetToolTip(
+            "View saved backups and restore if you copied to the wrong account"
+        )
+        self.backup_restore_btn.Bind(wx.EVT_BUTTON, self.on_open_backup_restore)
+
         self.theme_btn = FlatButton(
             panel,
             "Light Mode" if self.theme_mode == "dark" else "Dark Mode",
@@ -154,9 +173,9 @@ class FortniteCloudApp(wx.Frame):
             pad_x=12,
             pad_y=4,
         )
-        self.theme_btn.SetToolTip("Switch between Dark Mode and Light Mode.")
         self.theme_btn.Bind(wx.EVT_BUTTON, self.on_toggle_theme)
         header_row.Add(description, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+        header_row.Add(self.backup_restore_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         header_row.Add(self.theme_btn, 0, wx.ALIGN_CENTER_VERTICAL)
         main_sizer.Add(header_row, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 12)
 
@@ -182,20 +201,20 @@ class FortniteCloudApp(wx.Frame):
         self.switch_account_btn.SetToolTip("Open Epic Games in your browser to choose a different account.")
         self.switch_account_btn.Bind(wx.EVT_BUTTON, self.on_switch_browser_account)
 
-        self.profiles_btn = FlatButton(login_card.content, "Saved Shortcuts", t, pad_x=12, pad_y=6)
-        self.profiles_btn.SetToolTip("Optional saved shortcuts to quickly repeat a copy between two accounts.")
+        self.profiles_btn = FlatButton(login_card.content, "Saved Presets", t, pad_x=12, pad_y=6)
+        self.profiles_btn.SetToolTip("Optional saved presets to repeat a copy between two accounts")
         self.profiles_btn.Bind(wx.EVT_BUTTON, self.on_open_profiles)
 
         self.sync_guide_btn = FlatButton(
             login_card.content,
-            "Sync Guide: Source → Target",
+            "Sync Guide",
             t,
             variant="accent",
             pad_x=16,
             pad_y=7,
         )
         self.sync_guide_btn.SetToolTip(
-            "Step-by-step guide to copy settings from one Epic account to another."
+            "Step-by-step guide to copy settings from one Epic account to another"
         )
         self.sync_guide_btn.Bind(wx.EVT_BUTTON, self.on_open_sync_guide)
 
@@ -245,22 +264,32 @@ class FortniteCloudApp(wx.Frame):
 
         # Row 4: Paste authorization code (instantly highlights Authenticate when valid!)
         auth_code_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        auth_code_label = wx.StaticText(login_card.content, label="Authorization Code:")
+        auth_code_label = wx.StaticText(login_card.content, label="Authorization Code")
         self.auth_code_input = wx.TextCtrl(
             login_card.content,
             size=(400, -1),
             style=wx.TE_PROCESS_ENTER | wx.BORDER_NONE,
         )
+        self.auth_code_input.SetHint("Insert authorizationCode here")
         self.auth_code_input.Bind(wx.EVT_TEXT_ENTER, self.on_authenticate)
         self.auth_code_input.Bind(wx.EVT_TEXT, lambda _e: self._update_action_highlights())
-        self.auth_code_input.SetToolTip("Paste the Epic redirect link, code, or response text from your browser.")
+        self.auth_code_input.SetToolTip("Copy the text in quotes after authorizationCode in your browser and paste it here")
         self.auth_btn = FlatButton(login_card.content, "Authenticate", t, pad_x=14, pad_y=5)
-        self.auth_btn.SetToolTip("Sign in using the code pasted in the box.")
+        self.auth_btn.SetToolTip("Sign in using the authorization code pasted in the box")
         self.auth_btn.Bind(wx.EVT_BUTTON, self.on_authenticate)
         auth_code_sizer.Add(auth_code_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         auth_code_sizer.Add(border_wrap(login_card.content, self.auth_code_input), 1, wx.ALIGN_CENTER_VERTICAL)
         auth_code_sizer.Add(self.auth_btn, 0, wx.LEFT | wx.ALIGN_CENTER_VERTICAL, 10)
-        login_sizer.Add(auth_code_sizer, 0, wx.EXPAND)
+        login_sizer.Add(auth_code_sizer, 0, wx.BOTTOM | wx.EXPAND, 5)
+
+        self.auth_hint_lbl = wx.StaticText(
+            login_card.content,
+            label="After signing in through your browser, copy the text in quotes after authorizationCode and paste it above",
+        )
+        hint_font = self.auth_hint_lbl.GetFont()
+        hint_font.SetPointSize(max(7, hint_font.GetPointSize() - 1))
+        self.auth_hint_lbl.SetFont(hint_font)
+        login_sizer.Add(self.auth_hint_lbl, 0)
         login_card.content.SetSizer(login_sizer)
 
         files_card = ThemedCard(panel, "Cloud Files", t)
@@ -269,24 +298,15 @@ class FortniteCloudApp(wx.Frame):
         filter_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self.filter_check = ThemedCheckBox(files_card.content, label="Hide restricted files")
         self.filter_check.SetToolTip(
-            "When checked, restricted files are hidden and skipped by Copy All Device Settings."
+            "When checked, restricted files are hidden and skipped by Copy All Device Settings"
         )
         self.filter_check.SetValue(self.filter_restricted)
         self.filter_check.Bind(wx.EVT_CHECKBOX, self.on_filter_toggle)
-        self.backup_upload_check = ThemedCheckBox(
-            files_card.content, label="Back up before uploading"
-        )
-        self.backup_upload_check.SetToolTip(
-            "Automatically saves your current cloud file before replacing it during a manual upload."
-        )
-        self.backup_upload_check.SetValue(self.backup_on_upload)
-        self.backup_upload_check.Bind(wx.EVT_CHECKBOX, self._on_backup_upload_toggle)
         search_lbl = wx.StaticText(files_card.content, label="Search:")
         self.search_input = wx.TextCtrl(files_card.content, size=(180, -1), style=wx.BORDER_NONE)
-        self.search_input.SetToolTip("Filter the file list by name or platform.")
+        self.search_input.SetToolTip("Filter the file list by name or platform")
         self.search_input.Bind(wx.EVT_TEXT, lambda _e: self._apply_file_filter_and_sort())
         filter_sizer.Add(self.filter_check, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
-        filter_sizer.Add(self.backup_upload_check, 0, wx.ALIGN_CENTER_VERTICAL)
         filter_sizer.AddStretchSpacer(1)
         filter_sizer.Add(search_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         filter_sizer.Add(border_wrap(files_card.content, self.search_input), 0, wx.ALIGN_CENTER_VERTICAL)
@@ -323,29 +343,18 @@ class FortniteCloudApp(wx.Frame):
         self.progress_gauge.Hide()
 
         file_buttons = wx.BoxSizer(wx.HORIZONTAL)
-        self.backup_restore_btn = FlatButton(files_card.content, "Backup / Restore", t, pad_x=12, pad_y=5)
-        self.backup_restore_btn.SetToolTip(
-            "View saved backups (with account names) and restore if you copied to the wrong account."
-        )
-        self.backup_restore_btn.Bind(wx.EVT_BUTTON, self.on_open_backup_restore)
-
         self.refresh_btn = FlatButton(files_card.content, "Refresh List", t, pad_x=12, pad_y=5)
-        self.refresh_btn.SetToolTip("Reload cloud files for the signed-in account (F5).")
         self.refresh_btn.Bind(wx.EVT_BUTTON, self.on_refresh_files)
         self.download_btn = FlatButton(files_card.content, "Download", t, pad_x=12, pad_y=5)
-        self.download_btn.SetToolTip("Save the selected cloud file to this PC (Ctrl+S).")
         self.download_btn.Bind(wx.EVT_BUTTON, self.on_download)
         self.download_all_btn = FlatButton(files_card.content, "Download All", t, pad_x=12, pad_y=5)
-        self.download_all_btn.SetToolTip("Save all visible cloud files into a chosen folder.")
         self.download_all_btn.Bind(wx.EVT_BUTTON, self.on_download_all)
         self.upload_btn = FlatButton(files_card.content, "Upload File(s)", t, pad_x=12, pad_y=5)
-        self.upload_btn.SetToolTip("Upload local settings files to the signed-in account (Ctrl+U).")
         self.upload_btn.Bind(wx.EVT_BUTTON, self.on_upload)
         self.delete_btn = FlatButton(files_card.content, "Delete", t, variant="danger", pad_x=12, pad_y=5)
-        self.delete_btn.SetToolTip("Permanently delete the selected cloud file (no Delete key shortcut to avoid misclicks).")
+        self.delete_btn.SetToolTip("Permanently delete the selected cloud file")
         self.delete_btn.Bind(wx.EVT_BUTTON, self.on_delete)
 
-        file_buttons.Add(self.backup_restore_btn, 0, wx.RIGHT, 8)
         file_buttons.AddStretchSpacer(1)
         file_buttons.Add(self.refresh_btn, 0, wx.RIGHT, 8)
         file_buttons.Add(self.download_btn, 0, wx.RIGHT, 8)
@@ -371,10 +380,12 @@ class FortniteCloudApp(wx.Frame):
         status_sizer.Add(border_wrap(status_card.content, self.status_text), 1, wx.EXPAND)
         status_card.content.SetSizer(status_sizer)
 
-        # Deliberate, isolated footer row for "Remove All Saved Accounts"
+        # Deliberate, isolated footer row for Auto-update toggle and "Remove All Saved Accounts"
         footer_row = wx.BoxSizer(wx.HORIZONTAL)
         self.backup_hint_lbl = wx.StaticText(panel, label=f"Where backups are saved: {get_backups_dir()}")
-        self.backup_hint_lbl.SetToolTip("Backups are stored locally in this folder next to the app.")
+        self.auto_update_check = ThemedCheckBox(panel, label="Auto-update")
+        self.auto_update_check.SetValue(self.auto_update)
+        self.auto_update_check.Bind(wx.EVT_CHECKBOX, self._on_auto_update_toggle)
         self.remove_all_accounts_btn = FlatButton(
             panel, "Remove All Saved Accounts", t, variant="danger", pad_x=10, pad_y=4
         )
@@ -384,6 +395,7 @@ class FortniteCloudApp(wx.Frame):
         )
         self.remove_all_accounts_btn.Bind(wx.EVT_BUTTON, self.on_remove_all_accounts)
         footer_row.Add(self.backup_hint_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+        footer_row.Add(self.auto_update_check, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 14)
         footer_row.Add(self.remove_all_accounts_btn, 0, wx.ALIGN_CENTER_VERTICAL)
 
         main_sizer.Add(login_card, 0, wx.ALL | wx.EXPAND, 10)
@@ -397,13 +409,16 @@ class FortniteCloudApp(wx.Frame):
         bind_themed_text_context_menus(self, lambda: self.theme_mode)
         bind_themed_tooltips(self, lambda: self.theme_mode)
         self._refresh_account_choice(selected_id=self.store.active_account_id)
+        self._update_optional_buttons()
         self._update_button_states()
         self._apply_current_theme()
 
+        if self._migrated_files:
+            self.log_status(f"ℹ️ Imported existing files into config folder: {', '.join(self._migrated_files)}")
         if self.store.last_error:
             self.log_status(f"⚠️ {self.store.last_error}")
         self.log_status(f"Saved accounts file: {self.store.path}")
-        self.log_status("Note: Uploading a file with the exact same name replaces that cloud file.")
+        self.log_status("Note: Uploading a file with the exact same name replaces that cloud file")
 
     def _set_progress(self, current: int, total: int) -> None:
         if total <= 0:
@@ -421,6 +436,7 @@ class FortniteCloudApp(wx.Frame):
         apply_theme(self, self.theme_mode)
         self.theme_btn.SetLabel("Light Mode" if self.theme_mode == "dark" else "Dark Mode")
         self.backup_hint_lbl.SetForegroundColour(wx.Colour(t["muted"]))
+        self.auth_hint_lbl.SetForegroundColour(wx.Colour(t["muted"]))
         rerender_colored_log(self.status_text, self._log_history, self.theme_mode)
         if self._main_panel is not None:
             self._main_panel.Layout()
@@ -436,9 +452,84 @@ class FortniteCloudApp(wx.Frame):
                 except RuntimeError:
                     pass
 
+    def _update_optional_buttons(self) -> None:
+        """Only show Backup / Restore and Saved Presets when backups or presets exist in config/."""
+        has_backups = bool(scan_backups())
+        has_presets = bool(self.profiles.list_profiles())
+        self.backup_restore_btn.Show(has_backups)
+        self.profiles_btn.Show(has_presets)
+        if self._wizard is not None:
+            try:
+                self._wizard.backup_restore_btn.Show(has_backups)
+                self._wizard._root_panel.Layout()
+            except RuntimeError:
+                pass
+        if self._main_panel is not None:
+            self._main_panel.Layout()
+
+    def _on_auto_update_toggle(self, _event) -> None:
+        self.auto_update = bool(self.auto_update_check.GetValue())
+        self.prefs.set("auto_update", self.auto_update)
+
+    def _check_for_updates_worker(self) -> None:
+        update_info = check_latest_release(current_version=APP_VERSION)
+        if not update_info:
+            return
+        self._call_ui(self._prompt_update_if_needed, update_info)
+
+    def _prompt_update_if_needed(self, update_info: Dict) -> None:
+        if self._closing:
+            return
+        tag = str(update_info.get("tag_name") or "").strip()
+        if not tag or tag in self._skipped_update_tags:
+            return
+        has_asset = bool(update_info.get("asset_kind") and update_info.get("asset_url"))
+        with UpdateAvailableDialog(
+            self,
+            current_version=APP_VERSION,
+            latest_tag=tag,
+            has_asset=has_asset,
+            mode=self.theme_mode,
+        ) as dlg:
+            action = dlg.ShowModal()
+
+        if action == UpdateAvailableDialog.ACTION_OPEN_PAGE:
+            webbrowser.open(str(update_info.get("html_url")))
+            return
+        if action == UpdateAvailableDialog.ACTION_SKIP:
+            self._skipped_update_tags.add(tag)
+            return
+        if action == UpdateAvailableDialog.ACTION_UPDATE and has_asset:
+            target = get_running_script_path()
+            if target is None:
+                webbrowser.open(str(update_info.get("html_url")))
+                return
+            self.log_status(f"🔄 Downloading update {tag}...")
+            self._set_busy(True)
+            threading.Thread(
+                target=self._do_apply_update,
+                args=(str(update_info["asset_kind"]), str(update_info["asset_url"]), target, tag),
+                daemon=True,
+            ).start()
+
+    def _do_apply_update(self, asset_kind: str, asset_url: str, target: Path, tag: str) -> None:
+        ok, msg = download_and_replace_script(asset_kind, asset_url, target)
+        self._call_ui(self._after_apply_update, ok, msg, target, tag)
+
+    def _after_apply_update(self, ok: bool, msg: str, target: Path, tag: str) -> None:
+        self._set_busy(False)
+        if not ok:
+            self.log_status(f"❌ Update to {tag} failed: {msg}")
+            return
+        try:
+            relaunch_script(target)
+        except Exception as err:
+            self.log_status(f"⚠️ Updated to {tag}, please relaunch manually ({err})")
+            return
+        self.Close()
+
     def _on_backup_upload_toggle(self, _event) -> None:
-        self.backup_on_upload = bool(self.backup_upload_check.GetValue())
-        self.prefs.set("backup_on_manual_upload", self.backup_on_upload)
+        pass
 
     def _call_ui(self, func, *args) -> None:
         if self._closing:
@@ -540,13 +631,7 @@ class FortniteCloudApp(wx.Frame):
         return None
 
     def _set_active_label(self, text: str) -> None:
-        snap = self.auth.get_session_snapshot()
-        exp_hint = ""
-        if self.auth.is_authenticated() and snap.get("expires_at"):
-            exp_text = format_session_expiry(snap.get("expires_at"))
-            if exp_text:
-                exp_hint = f"  —  {exp_text}"
-        self.active_account_label.SetLabel(f"Active account: {text}{exp_hint}")
+        self.active_account_label.SetLabel(f"Active account: {text}")
         if self._main_panel is not None:
             self._main_panel.Layout()
         else:
@@ -584,7 +669,6 @@ class FortniteCloudApp(wx.Frame):
         self.remove_selected_account_btn.Enable(can_act and has_removable_account)
         self.remove_all_accounts_btn.Enable(can_act and has_saved_accounts)
         self.filter_check.Enable(can_act)
-        self.backup_upload_check.Enable(can_act)
         self.refresh_btn.Enable(can_act and authed)
         self.upload_btn.Enable(can_act and authed)
         self.download_all_btn.Enable(can_act and authed and bool(self._visible_files))
@@ -612,15 +696,45 @@ class FortniteCloudApp(wx.Frame):
             refreshed, _ = self.auth.try_refresh_current_session()
             if refreshed:
                 self._persist_current_session()
-                self._call_ui(self.log_status, "ℹ️ Session refreshed automatically — retrying.")
+                self._call_ui(self.log_status, "ℹ️ Session refreshed automatically, retrying")
                 return fn()
         return result
 
+    @staticmethod
+    def _is_network_failure(message: str) -> bool:
+        """Return True if an auth error looks like a temporary network outage rather than token expiry."""
+        lower = (message or "").lower()
+        return any(tok in lower for tok in ("network error", "timed out", "timeout", "connection", "dns"))
+
+    def _remove_expired_account(self, account_id: Optional[str]) -> Optional[str]:
+        """Remove an expired account from disk store and return its display label."""
+        if not account_id:
+            return None
+        removed, _ = self.store.remove_account(account_id)
+        if removed:
+            return format_account_label(account_id, removed.get("display_name"))
+        return None
+
+    def _refresh_account_views(self, selected_id: Optional[str] = None) -> None:
+        """Keep main dropdown, Sync Guide dropdowns, and Saved Presets in sync after removals."""
+        self._refresh_account_choice(selected_id=selected_id)
+        self._notify_wizard("accounts_changed")
+        if self._profiles_dlg is not None:
+            try:
+                self._profiles_dlg.refresh_profiles()
+            except RuntimeError:
+                self._profiles_dlg = None
+
     def _handle_mid_session_expiry(self) -> None:
+        expired_id = self.auth.get_credentials()[1]
         self.auth.clear_session()
+        removed_label = self._remove_expired_account(expired_id)
+        if removed_label:
+            self.log_status(f"🗑️ Removed expired account: {removed_label}")
         self.cloud_files = []
         self.update_files_list([])
         self._set_active_label(SESSION_EXPIRED_STATUS)
+        self._refresh_account_views(selected_id=None)
         self._notify_wizard("session_expired")
 
     def _persist_current_session(self) -> None:
@@ -679,20 +793,86 @@ class FortniteCloudApp(wx.Frame):
 
     def do_auto_load(self, active_record: Optional[Dict[str, Optional[str]]]) -> None:
         notes: List[str] = []
+        removed_expired: List[str] = []
+        active_id = active_record.get("account_id") if active_record else None
+        activated = False
+        activated_msg = ""
+        activated_updated = False
 
-        if active_record is not None:
+        # Validate active account first
+        if active_record is not None and active_id:
             try:
                 ok, msg, updated = self.auth.restore_saved_account(active_record)
                 if ok:
-                    self._call_ui(self.after_account_activated, True, msg, updated, active_record.get("account_id"))
-                    return
-                notes.append(msg)
+                    activated = True
+                    activated_msg = msg
+                    activated_updated = updated
+                else:
+                    notes.append(msg)
+                    if not self._is_network_failure(msg):
+                        lbl = self._remove_expired_account(active_id)
+                        if lbl:
+                            removed_expired.append(lbl)
             except Exception as err:
                 notes.append(f"Saved session check failed: {err}")
+
+        # Validate any other saved accounts so expired entries from old accounts.json are removed too
+        checker = EpicGamesAuth(timeout=self.auth.timeout)
+        try:
+            for rec in self.store.list_accounts():
+                rec_id = rec.get("account_id")
+                if not rec_id or rec_id == active_id:
+                    continue
+                ok, msg, updated = checker.restore_saved_account(rec)
+                if ok:
+                    if updated:
+                        snap = checker.get_session_snapshot()
+                        self.store.upsert_account(
+                            account_id=rec_id,
+                            display_name=snap.get("display_name"),
+                            access_token=snap.get("access_token"),
+                            refresh_token=snap.get("refresh_token"),
+                            make_active=False,
+                            expires_at=snap.get("expires_at"),
+                            refresh_expires_at=snap.get("refresh_expires_at"),
+                        )
+                    if not activated:
+                        self.auth.load_session(
+                            account_id=rec_id,
+                            access_token=checker.access_token or "",
+                            refresh_token=checker.refresh_token,
+                            display_name=checker.display_name,
+                            expires_at=checker.expires_at,
+                            refresh_expires_at=checker.refresh_expires_at,
+                        )
+                        activated = True
+                        activated_msg = msg
+                        activated_updated = False
+                        active_id = rec_id
+                elif not self._is_network_failure(msg):
+                    lbl = self._remove_expired_account(rec_id)
+                    if lbl:
+                        removed_expired.append(lbl)
+        finally:
+            checker.close()
+
+        if activated:
+            if removed_expired:
+                self._call_ui(
+                    self.log_status,
+                    f"🗑️ Removed {len(removed_expired)} expired account(s): {', '.join(removed_expired)}",
+                )
+            self._call_ui(self.after_account_activated, True, activated_msg, activated_updated, active_id)
+            return
 
         try:
             ok_pc, msg_pc, status_kind = self.auth.import_from_pc()
             if ok_pc:
+                if removed_expired:
+                    self._call_ui(
+                        self.log_status,
+                        f"🗑️ Removed {len(removed_expired)} expired account(s): {', '.join(removed_expired)}",
+                    )
                 self._call_ui(self.after_account_activated, True, msg_pc, True, None)
                 return
             if status_kind != "missing":
@@ -700,32 +880,40 @@ class FortniteCloudApp(wx.Frame):
         except Exception as err:
             notes.append(f"PC session check failed: {err}")
 
-        self._call_ui(self.after_auto_load_failed, notes, active_record)
+        self._call_ui(self.after_auto_load_failed, notes, active_record, removed_expired)
 
     def after_auto_load_failed(
         self,
         notes: List[str],
         active_record: Optional[Dict[str, Optional[str]]],
+        removed_expired: Optional[List[str]] = None,
     ) -> None:
         self.auth.clear_session()
+        removed = removed_expired or []
+        if removed:
+            self.log_status(f"🗑️ Removed {len(removed)} expired account(s): {', '.join(removed)}")
         for note in notes:
             self.log_status(f"⚠️ {note}")
-        if not notes:
+        if not notes and not removed:
             if not self.store.has_accounts():
                 self.log_status(
-                    "No saved accounts yet. Click 'Login with Epic (Current)' or open the Sync Guide."
+                    "No saved accounts yet. Click 'Login with Epic (Current)' or open the Sync Guide"
                 )
             else:
                 self.log_status(
-                    "No active session found. Pick a saved account or click 'Switch Account (Browser)'."
+                    "No active session found. Pick a saved account or click 'Switch Account (Browser)'"
                 )
 
-        self._set_active_label(SESSION_EXPIRED_STATUS)
-        self._refresh_account_choice(selected_id=active_record.get("account_id") if active_record else None)
+        # Show "Account login expired" if accounts expired/were removed; otherwise "Not signed in"
+        if removed or self.store.has_accounts():
+            self._set_active_label(SESSION_EXPIRED_STATUS)
+            self._notify_wizard("session_expired")
+        else:
+            self._set_active_label("Not signed in")
+        self._refresh_account_views(selected_id=None)
         self.cloud_files = []
         self.update_files_list([])
         self._set_busy(False)
-        self._notify_wizard("session_expired")
 
     def after_account_activated(
         self,
@@ -745,7 +933,7 @@ class FortniteCloudApp(wx.Frame):
             snap = self.auth.get_session_snapshot()
             label = format_account_label(snap.get("account_id"), snap.get("display_name"))
             self._set_active_label(label)
-            self._refresh_account_choice(selected_id=snap.get("account_id"))
+            self._refresh_account_views(selected_id=snap.get("account_id"))
             self.cloud_files = []
             self.update_files_list([])
             self._set_busy(False)
@@ -754,11 +942,16 @@ class FortniteCloudApp(wx.Frame):
         else:
             self.log_status(f"❌ {message}")
             self.auth.clear_session()
+            removed_label = None
+            if fallback_account_id and not self._is_network_failure(message):
+                removed_label = self._remove_expired_account(fallback_account_id)
+                if removed_label:
+                    self.log_status(f"🗑️ Removed expired account: {removed_label}")
             self.cloud_files = []
             self.update_files_list([])
             self._set_active_label(SESSION_EXPIRED_STATUS)
-            self._refresh_account_choice(
-                selected_id=fallback_account_id if fallback_account_id else self.store.active_account_id
+            self._refresh_account_views(
+                selected_id=None if removed_label else (fallback_account_id if fallback_account_id else self.store.active_account_id)
             )
             self._set_busy(False)
             self._notify_wizard("auth_failed", {"message": message})
@@ -1459,6 +1652,7 @@ class FortniteCloudApp(wx.Frame):
             self.log_status(f"✅ [Sync Guide] {message}" if success else f"❌ [Sync Guide] {message}")
         if not success and is_auth_expired_error(message):
             self._handle_mid_session_expiry()
+        self._update_optional_buttons()
         self._set_busy(False)
         self._notify_wizard(
             "wizard_upload_done",
@@ -1735,12 +1929,69 @@ class FortniteCloudApp(wx.Frame):
         self._update_button_states()
         event.Skip()
 
+    def start_refresh_source_and_target(
+        self,
+        source_id: Optional[str],
+        target_id: Optional[str],
+    ) -> None:
+        if self._busy:
+            return
+        self._set_busy(True)
+        threading.Thread(
+            target=self._do_refresh_source_and_target,
+            args=(source_id, target_id),
+            daemon=True,
+        ).start()
+
+    def _do_refresh_source_and_target(
+        self,
+        source_id: Optional[str],
+        target_id: Optional[str],
+    ) -> None:
+        # Check source account validity without disrupting current active target session
+        src_note = ""
+        if source_id:
+            src_rec = self.store.get_account(source_id)
+            if not src_rec:
+                src_note = "Source account is no longer saved."
+            else:
+                checker = EpicGamesAuth(timeout=self.auth.timeout)
+                try:
+                    ok, msg, updated = checker.restore_saved_account(src_rec)
+                    if ok:
+                        if updated:
+                            snap = checker.get_session_snapshot()
+                            self.store.upsert_account(
+                                account_id=source_id,
+                                display_name=snap.get("display_name"),
+                                access_token=snap.get("access_token"),
+                                refresh_token=snap.get("refresh_token"),
+                                make_active=False,
+                                expires_at=snap.get("expires_at"),
+                                refresh_expires_at=snap.get("refresh_expires_at"),
+                            )
+                        src_note = "Source account ready."
+                    elif not self._is_network_failure(msg):
+                        self._remove_expired_account(source_id)
+                        src_note = "Source account login expired and was removed."
+                    else:
+                        src_note = f"Source check failed: {msg}"
+                finally:
+                    checker.close()
+
+        # Refresh currently active target account file list
+        list_ok, list_msg, files = self._run_cloud_with_silent_refresh(
+            lambda: self.cloud.list_files(filter_restricted=self.filter_restricted)
+        )
+        full_msg = f"{src_note} | {list_msg}" if src_note else list_msg
+        self._call_ui(self.after_list_files, list_ok, full_msg, files)
+
     def on_download(self, _event) -> None:
         if self._busy:
             return
         selected = self.files_list.GetFirstSelected()
         if selected < 0 or selected >= len(self._visible_files):
-            self.log_status("❌ Select a file first.")
+            self.log_status("❌ Select a file first")
             self._update_button_states()
             return
 
@@ -1760,12 +2011,26 @@ class FortniteCloudApp(wx.Frame):
                 return
             save_path = file_dialog.GetPath()
 
+        with ThemedChoiceDialog(
+            self,
+            title="Backup Option",
+            message=f"Also save a backup copy of '{filename}' in your backups folder?",
+            mode=self.theme_mode,
+            primary_label="Download & Back Up",
+            secondary_label="Download Only",
+            cancel_label="Cancel",
+        ) as choice_dlg:
+            res = choice_dlg.ShowModal()
+            if res == ThemedChoiceDialog.CHOICE_CANCEL:
+                return
+            also_backup = res == ThemedChoiceDialog.CHOICE_PRIMARY
+
         self.prefs.set("last_dir", str(Path(save_path).parent))
         self.log_status(f"⬇️ Downloading {filename}...")
         self._set_busy(True)
         threading.Thread(
             target=self.do_download_file,
-            args=(filename, save_path, not self.filter_restricted),
+            args=(filename, save_path, not self.filter_restricted, also_backup),
             daemon=True,
         ).start()
 
@@ -1773,7 +2038,7 @@ class FortniteCloudApp(wx.Frame):
         if self._busy:
             return
         if not self._visible_files:
-            self.log_status("❌ No files available to download.")
+            self.log_status("❌ No files available to download")
             return
 
         default_dir = str(self.prefs.get("last_dir") or "")
@@ -1787,6 +2052,20 @@ class FortniteCloudApp(wx.Frame):
                 return
             save_dir = dir_dialog.GetPath()
 
+        with ThemedChoiceDialog(
+            self,
+            title="Backup Option",
+            message=f"Also save backup copies of all {len(self._visible_files)} files in your backups folder?",
+            mode=self.theme_mode,
+            primary_label="Download & Back Up",
+            secondary_label="Download Only",
+            cancel_label="Cancel",
+        ) as choice_dlg:
+            res = choice_dlg.ShowModal()
+            if res == ThemedChoiceDialog.CHOICE_CANCEL:
+                return
+            also_backup = res == ThemedChoiceDialog.CHOICE_PRIMARY
+
         self.prefs.set("last_dir", save_dir)
         files_snapshot = [dict(f) for f in self._visible_files]
         self.log_status(f"⬇️ Downloading {len(files_snapshot)} file(s)...")
@@ -1794,21 +2073,48 @@ class FortniteCloudApp(wx.Frame):
         self._set_progress(0, len(files_snapshot))
         threading.Thread(
             target=self.do_download_all_files,
-            args=(save_dir, files_snapshot, not self.filter_restricted),
+            args=(save_dir, files_snapshot, not self.filter_restricted, also_backup),
             daemon=True,
         ).start()
 
-    def do_download_file(self, filename: str, save_path: str, allow_restricted: bool) -> None:
+    def do_download_file(self, filename: str, save_path: str, allow_restricted: bool, also_backup: bool = False) -> None:
         success, message = self._run_cloud_with_silent_refresh(
             lambda: self.cloud.download_file(filename, save_path, allow_restricted=allow_restricted)
         )
+        if success and also_backup:
+            import shutil
+
+            snap = self.auth.get_session_snapshot()
+            hint = snap.get("display_name") or snap.get("account_id") or "account"
+            bpath = make_backup_path(hint, filename, suffix="_manual_backup")
+            try:
+                bpath.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(save_path, bpath)
+                write_backup_metadata(
+                    bpath,
+                    filename=filename,
+                    target_account_id=snap.get("account_id"),
+                    target_display_name=snap.get("display_name"),
+                    backup_reason="manual_backup",
+                )
+            except OSError:
+                pass
         self._call_ui(self.after_download_file, success, message)
 
-    def do_download_all_files(self, save_dir: str, files_snapshot: List[Dict], allow_restricted: bool) -> None:
+    def do_download_all_files(self, save_dir: str, files_snapshot: List[Dict], allow_restricted: bool, also_backup: bool = False) -> None:
+        import shutil
+
+        snap = self.auth.get_session_snapshot()
+        hint = snap.get("display_name") or snap.get("account_id") or "account"
         total_files = len(files_snapshot)
         successful = 0
         failed = 0
         auth_expired = False
+
+        backup_dir = None
+        if also_backup:
+            folder_name = f"{sanitize_local_filename(hint, fallback='account')}_manual_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            backup_dir = get_backups_dir() / folder_name
 
         for i, file_info in enumerate(files_snapshot):
             self._call_ui(self._set_progress, i + 1, total_files)
@@ -1828,6 +2134,20 @@ class FortniteCloudApp(wx.Frame):
             )
             if success:
                 successful += 1
+                if backup_dir is not None:
+                    try:
+                        backup_dir.mkdir(parents=True, exist_ok=True)
+                        bpath = safe_join_directory(str(backup_dir), filename, fallback=f"file_{i}")
+                        shutil.copy2(save_path, bpath)
+                        write_backup_metadata(
+                            bpath,
+                            filename=filename,
+                            target_account_id=snap.get("account_id"),
+                            target_display_name=snap.get("display_name"),
+                            backup_reason="manual_backup",
+                        )
+                    except OSError:
+                        pass
             else:
                 failed += 1
                 self._call_ui(self.log_status, f"❌ {message}")
@@ -1841,6 +2161,7 @@ class FortniteCloudApp(wx.Frame):
         self.log_status(f"✅ {message}" if success else f"❌ {message}")
         if not success and is_auth_expired_error(message):
             self._handle_mid_session_expiry()
+        self._update_optional_buttons()
         self._set_busy(False)
 
     def after_download_all(self, total: int, successful: int, failed: int, auth_expired: bool = False) -> None:
@@ -1849,6 +2170,7 @@ class FortniteCloudApp(wx.Frame):
         self.log_status(f"{icon} Download complete: {successful}/{total} succeeded, {failed} failed.")
         if auth_expired:
             self._handle_mid_session_expiry()
+        self._update_optional_buttons()
         self._set_busy(False)
 
     def on_upload(self, _event) -> None:
@@ -1868,6 +2190,21 @@ class FortniteCloudApp(wx.Frame):
 
         if not paths:
             return
+
+        with ThemedChoiceDialog(
+            self,
+            title="Backup Before Upload",
+            message=f"Back up existing cloud file(s) before uploading {len(paths)} file(s)?",
+            mode=self.theme_mode,
+            primary_label="Back Up & Upload",
+            secondary_label="Skip Backup",
+            cancel_label="Cancel",
+        ) as choice_dlg:
+            res = choice_dlg.ShowModal()
+            if res == ThemedChoiceDialog.CHOICE_CANCEL:
+                return
+            backup_existing = res == ThemedChoiceDialog.CHOICE_PRIMARY
+
         self.prefs.set("last_dir", str(Path(paths[0]).parent))
 
         for p in paths:
@@ -1875,7 +2212,7 @@ class FortniteCloudApp(wx.Frame):
             if base.lower().startswith("clientsettings") and base.lower() != "clientsettings.sav":
                 self.log_status(
                     f"ℹ️ Tip: '{base}' will be uploaded under that exact name. Rename it to "
-                    "'ClientSettings.Sav' to replace your PC bindings."
+                    "'ClientSettings.Sav' to replace your PC bindings"
                 )
 
         self.log_status(f"⬆️ Uploading {len(paths)} file(s)...")
@@ -1883,7 +2220,7 @@ class FortniteCloudApp(wx.Frame):
         self._set_progress(0, len(paths))
         threading.Thread(
             target=self.do_upload_files,
-            args=(paths, self.backup_on_upload, not self.filter_restricted),
+            args=(paths, backup_existing, not self.filter_restricted),
             daemon=True,
         ).start()
 

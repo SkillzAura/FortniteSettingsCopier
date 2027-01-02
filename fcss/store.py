@@ -229,6 +229,7 @@ class PreferencesStore:
         "filter_restricted": True,
         "backup_on_manual_upload": True,
         "skip_identical_uploads": True,
+        "auto_update": True,
         "window_width": 960,
         "window_height": 760,
         "last_dir": "",

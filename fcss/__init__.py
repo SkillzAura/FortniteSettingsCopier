@@ -1,4 +1,6 @@
-"""Fortnite Cloud Settings Sync Tool (v6) - Modular Package."""
+"""FortniteSettingsCopier - Modular Package."""
 
-__version__ = "6.0.0"
-__app_name__ = "Fortnite Cloud Settings Sync"
+from fcss.constants import APP_VERSION
+
+__version__ = APP_VERSION
+__app_name__ = "FortniteSettingsCopier"

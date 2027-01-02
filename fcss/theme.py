@@ -123,7 +123,7 @@ def style_list_ctrl(lst: wx.ListCtrl, t: Dict[str, str], dark: bool) -> None:
 
 def apply_theme(window: wx.Window, mode: str) -> None:
     """Recursively apply the selected color theme across a window and its children."""
-    from fcss.widgets import FlatButton, ListHeaderBar, ThemedCard, ThemedCheckBox, ThemedCheckList
+    from fcss.widgets import FlatButton, ListHeaderBar, StepTab, ThemedCard, ThemedCheckBox, ThemedCheckList
 
     t = THEMES[mode]
     dark = mode == "dark"
@@ -146,6 +146,10 @@ def apply_theme(window: wx.Window, mode: str) -> None:
             return
 
         if isinstance(win, FlatButton):
+            win.set_theme(t)
+            return
+
+        if isinstance(win, StepTab):
             win.set_theme(t)
             return
 

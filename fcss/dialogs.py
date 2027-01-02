@@ -27,6 +27,7 @@ from fcss.widgets import (
     ThemedConfirmDialog,
     bind_themed_text_context_menus,
     bind_themed_tooltips,
+    create_app_icon,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +75,7 @@ class BackupRestoreDialog(wx.Dialog):
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         self.app = app_frame
+        self.SetIcon(create_app_icon(32))
         self._records: List[Dict] = []
         self._filtered_records: List[Dict] = []
         self._sort_col: int = 4
@@ -377,10 +379,10 @@ class BackupRestoreDialog(wx.Dialog):
 
 
 class SyncProfilesDialog(wx.Dialog):
-    """Optional saved Source -> Target sync shortcuts with automatic expiry tracking."""
+    """Optional saved Source to Target sync presets with automatic expiry tracking."""
 
     COL_SPECS = [
-        ("Shortcut Name", 170),
+        ("Preset Name", 170),
         ("Copy From", 150),
         ("Copy To", 150),
         ("Files", 130),
@@ -391,11 +393,12 @@ class SyncProfilesDialog(wx.Dialog):
     def __init__(self, app_frame: "FortniteCloudApp"):
         super().__init__(
             app_frame,
-            title="Saved Sync Shortcuts (Optional)",
+            title="Saved Presets",
             size=(920, 520),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         self.app = app_frame
+        self.SetIcon(create_app_icon(32))
         self._profiles: List[Dict] = []
 
         self._build_ui()
@@ -419,10 +422,7 @@ class SyncProfilesDialog(wx.Dialog):
 
         info = wx.StaticText(
             root,
-            label=(
-                "Optional shortcuts remember which accounts and settings files you copy between. "
-                "They automatically expire when either account needs to sign in again."
-            ),
+            label="Optional presets remember your accounts and settings files. They expire when either account login expires",
         )
         sizer.Add(info, 0, wx.ALL | wx.EXPAND, 12)
 
@@ -436,7 +436,7 @@ class SyncProfilesDialog(wx.Dialog):
         )
         for idx, (label, width) in enumerate(self.COL_SPECS):
             self.list_ctrl.InsertColumn(idx, label, width=width)
-        self.list_ctrl.SetToolTip("Select a saved shortcut to open it in the Sync Guide, extend its time, or remove it.")
+        self.list_ctrl.SetToolTip("Select a preset to open it in the Sync Guide, extend its time, or delete it")
         self.list_ctrl.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_selection_changed)
         self.list_ctrl.Bind(wx.EVT_LIST_ITEM_DESELECTED, self._on_selection_changed)
         self.list_ctrl.Bind(wx.EVT_LIST_COL_END_DRAG, lambda _e: self._sync_header_widths())
@@ -445,9 +445,9 @@ class SyncProfilesDialog(wx.Dialog):
         list_wrap.SetSizer(lw_sizer)
         sizer.Add(list_wrap, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
 
-        detail_card = ThemedCard(root, "Selected Shortcut Status", t)
+        detail_card = ThemedCard(root, "Selected Preset Status", t)
         d_sizer = wx.BoxSizer(wx.VERTICAL)
-        self.detail_status_lbl = wx.StaticText(detail_card.content, label="Select a shortcut to view details.")
+        self.detail_status_lbl = wx.StaticText(detail_card.content, label="Select a preset to view details")
         self.detail_files_lbl = wx.StaticText(detail_card.content, label="Files: -")
         d_sizer.Add(self.detail_status_lbl, 0, wx.BOTTOM | wx.EXPAND, 4)
         d_sizer.Add(self.detail_files_lbl, 0, wx.EXPAND)
@@ -456,16 +456,16 @@ class SyncProfilesDialog(wx.Dialog):
 
         btns = wx.BoxSizer(wx.HORIZONTAL)
         self.prune_btn = FlatButton(root, "Clean Up Expired", t)
-        self.prune_btn.SetToolTip("Remove all saved shortcuts whose accounts expired or were removed.")
+        self.prune_btn.SetToolTip("Remove all saved presets whose accounts expired or were removed")
         self.prune_btn.Bind(wx.EVT_BUTTON, self._on_prune)
-        self.delete_btn = FlatButton(root, "Delete Shortcut", t, variant="danger")
-        self.delete_btn.SetToolTip("Delete only the selected shortcut. This does not affect your Epic accounts.")
+        self.delete_btn = FlatButton(root, "Delete Preset", t, variant="danger")
+        self.delete_btn.SetToolTip("Delete only this preset. Your Epic accounts are not affected")
         self.delete_btn.Bind(wx.EVT_BUTTON, self._on_delete)
         self.renew_btn = FlatButton(root, "Extend Time", t)
-        self.renew_btn.SetToolTip("Keep this shortcut active for another 7 days (after both accounts are signed in).")
+        self.renew_btn.SetToolTip("Keep this preset active for another 7 days after both accounts are signed in")
         self.renew_btn.Bind(wx.EVT_BUTTON, self._on_renew)
-        self.load_btn = FlatButton(root, "Open in Sync Guide →", t, variant="accent", pad_x=14, pad_y=6)
-        self.load_btn.SetToolTip("Open the Sync Guide with these accounts and files ready (disabled if expired).")
+        self.load_btn = FlatButton(root, "Open in Sync Guide", t, variant="accent", pad_x=14, pad_y=6)
+        self.load_btn.SetToolTip("Open the Sync Guide with these accounts and files ready")
         self.load_btn.Bind(wx.EVT_BUTTON, self._on_load)
         self.close_btn = FlatButton(root, "Close", t, pad_x=14, pad_y=6)
         self.close_btn.SetToolTip("Close this window (Esc).")
@@ -631,8 +631,8 @@ class SyncProfilesDialog(wx.Dialog):
             return
         with ThemedConfirmDialog(
             self,
-            "Delete Shortcut",
-            f"Delete saved sync shortcut '{prof.get('name')}'?",
+            "Delete Preset",
+            f"Delete saved preset '{prof.get('name')}'?",
             self.app.theme_mode,
             confirm_label="Delete",
             cancel_label="Cancel",
@@ -641,6 +641,7 @@ class SyncProfilesDialog(wx.Dialog):
             if dlg.ShowModal() != wx.ID_YES:
                 return
         self.app.profiles.delete_profile(str(prof["id"]))
+        self.app._update_optional_buttons()
         self.refresh_profiles()
 
     def _on_prune(self, _event) -> None:
@@ -648,5 +649,6 @@ class SyncProfilesDialog(wx.Dialog):
         if err:
             self.app.log_status(f"⚠️ {err}")
         elif count > 0:
-            self.app.log_status(f"🗑️ Cleaned up {count} expired shortcut(s).")
+            self.app.log_status(f"🗑️ Cleaned up {count} expired preset(s)")
+        self.app._update_optional_buttons()
         self.refresh_profiles()
